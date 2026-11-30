@@ -1,0 +1,1388 @@
+(() => {
+  const CARD_PAGE = 5;
+  const ROW_PAGE = 20;
+  const LS_CART = "marketprice_shopping_list_v1";
+  const LS_PREFS = "marketprice_prefs_v1";
+  const MARKETS = [
+    { key: "novus", label: "🟢 Novus", short: "Novus" },
+    { key: "atb", label: "🔵 АТБ", short: "АТБ" },
+    { key: "silpo", label: "🟠 Сільпо", short: "Сільпо" },
+    { key: "fora", label: "🔴 Фора", short: "Фора" },
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u) ? u : "");
+  const fmt = (n) => Number(n).toFixed(2) + " грн";
+
+  const loadLS = (key, fallback) => {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const saveLS = (key, val) => {
+    try {
+      localStorage.setItem(key, JSON.stringify(val));
+    } catch {
+      /* переповнений або заблокований storage */
+    }
+  };
+
+  // --- СТАН ---
+  const prefs = loadLS(LS_PREFS, { location: "", market: "all", history: [], activeTab: "search" });
+  let cart = loadLS(LS_CART, []);
+  if (!Array.isArray(cart)) cart = [];
+
+  let market = prefs.market || "all";
+  let viewMode = "common";
+  let sortBy = "matches";
+  let filterText = "";
+  let onlyStock = false;
+  let onlyPromo = false;
+  let lastData = null;
+  let userCoords = null;
+  let cartFilter = "all";
+  let cartSort = "newest";
+  let cartQuery = "";
+  let toastTimer = null;
+
+  const form = $("search-form");
+  const qInput = $("q");
+  const locationInput = $("location");
+  const statusEl = $("status");
+  const aiHintEl = $("ai-hint");
+  const statsEl = $("stats-panel");
+  const toolbarEl = $("toolbar");
+  const resultsEl = $("results");
+  const geoBtn = $("geo-btn");
+  const geoInfo = $("geo-info");
+
+  // Відновлення збережених налаштувань
+  if (prefs.location) locationInput.value = prefs.location;
+  $("markets").querySelectorAll(".chip").forEach((c) => {
+    c.classList.toggle("active", c.dataset.market === market);
+  });
+
+  function savePrefs() {
+    saveLS(LS_PREFS, {
+      location: locationInput.value.trim(),
+      market,
+      history: (prefs.history || []).slice(0, 6),
+      activeTab: $("panel-cart").hidden ? "search" : "cart",
+    });
+  }
+
+  function showToast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.hidden = true; }, 2200);
+  }
+
+  function setFieldError(inputEl, errEl, msg) {
+    if (msg) {
+      inputEl.classList.add("input-error");
+      errEl.textContent = "⚠️ " + msg;
+      errEl.hidden = false;
+    } else {
+      inputEl.classList.remove("input-error");
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+  }
+
+  function setStatus(text, isError = false) {
+    statusEl.textContent = text;
+    statusEl.classList.toggle("error", isError);
+  }
+
+  // --- ВКЛАДКИ ---
+  function switchTab(tab) {
+    const isCart = tab === "cart";
+    $("panel-search").hidden = isCart;
+    $("panel-cart").hidden = !isCart;
+    $("tab-btn-search").classList.toggle("active", !isCart);
+    $("tab-btn-cart").classList.toggle("active", isCart);
+    $("tab-btn-search").setAttribute("aria-selected", String(!isCart));
+    $("tab-btn-cart").setAttribute("aria-selected", String(isCart));
+    savePrefs();
+    if (isCart) renderCart();
+  }
+
+  $("tab-btn-search").addEventListener("click", () => switchTab("search"));
+  $("tab-btn-cart").addEventListener("click", () => switchTab("cart"));
+
+  // --- ІСТОРІЯ ПОШУКУ ---
+  function renderHistory() {
+    const hist = prefs.history || [];
+    const wrap = $("history-wrap");
+    const box = $("history-chips");
+    box.replaceChildren();
+    if (!hist.length) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    hist.forEach((term) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "chip chip-mini";
+      b.textContent = term;
+      b.addEventListener("click", () => {
+        qInput.value = term;
+        setFieldError(qInput, $("q-error"), "");
+        form.requestSubmit();
+      });
+      box.appendChild(b);
+    });
+  }
+
+  function pushHistory(term) {
+    const clean = term.trim();
+    if (!clean) return;
+    prefs.history = [clean, ...(prefs.history || []).filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 6);
+    savePrefs();
+    renderHistory();
+  }
+
+  // --- ГЕОЛОКАЦІЯ ТА РАЙОНИ ---
+  function clearGeo() {
+    userCoords = null;
+    geoBtn.classList.remove("active");
+    geoInfo.hidden = true;
+    geoInfo.classList.remove("error");
+    geoInfo.replaceChildren();
+  }
+
+  function showGeoInfo(stores) {
+    geoInfo.hidden = false;
+    geoInfo.classList.remove("error");
+    geoInfo.replaceChildren();
+    const title = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = "📍 Найближчі магазини поруч із вами:";
+    title.appendChild(strong);
+
+    const list = document.createElement("div");
+    list.className = "geo-list";
+    MARKETS.forEach((m) => {
+      const s = stores[m.key];
+      if (!s) return;
+      const item = document.createElement("span");
+      item.textContent = `${m.label}: ${s.name}`;
+      list.appendChild(item);
+    });
+    geoInfo.append(title, list);
+  }
+
+  function showGeoError(msg) {
+    userCoords = null;
+    geoBtn.classList.remove("active");
+    geoInfo.hidden = false;
+    geoInfo.classList.add("error");
+    geoInfo.textContent = "⚠️ " + msg;
+  }
+
+  geoBtn.addEventListener("click", () => {
+    if (geoBtn.classList.contains("active")) {
+      clearGeo();
+      return;
+    }
+    if (!navigator.geolocation) {
+      showGeoError("Ваш браузер не підтримує геолокацію.");
+      return;
+    }
+    $("zones").querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+    locationInput.value = "";
+    setFieldError(locationInput, $("loc-error"), "");
+    geoBtn.disabled = true;
+    geoBtn.textContent = "⏳ Визначаю…";
+
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lon = pos.coords.longitude;
+        try {
+          const r = await fetch(`/api/nearest?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
+          const data = await r.json();
+          if (!r.ok) throw new Error(data.error || "Не вдалося знайти магазини");
+          userCoords = { lat, lon };
+          geoBtn.classList.add("active");
+          showGeoInfo(data.stores);
+          savePrefs();
+        } catch (err) {
+          showGeoError(err.message);
+        } finally {
+          geoBtn.disabled = false;
+          geoBtn.textContent = "📍 Моя геолокація";
+        }
+      },
+      (err) => {
+        geoBtn.disabled = false;
+        geoBtn.textContent = "📍 Моя геолокація";
+        const msgs = {
+          1: "Доступ до геолокації заборонено. Дозвольте його у браузері або оберіть район нижче.",
+          2: "Не вдалося визначити координати пристрою.",
+          3: "Час очікування геолокації вийшов. Спробуйте ще раз.",
+        };
+        showGeoError(msgs[err.code] || "Помилка геолокації.");
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+  });
+
+  async function loadZones() {
+    try {
+      const r = await fetch("/api/zones");
+      const { zones } = await r.json();
+      const box = $("zones");
+      const savedLoc = locationInput.value.trim().toLowerCase();
+      zones.forEach((z) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip" + (savedLoc && savedLoc === z.query.toLowerCase() ? " active" : "");
+        b.textContent = "🚇 " + z.title;
+        b.addEventListener("click", () => {
+          const active = b.classList.contains("active");
+          clearGeo();
+          box.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+          if (active) {
+            locationInput.value = "";
+          } else {
+            b.classList.add("active");
+            locationInput.value = z.query;
+          }
+          setFieldError(locationInput, $("loc-error"), "");
+          savePrefs();
+        });
+        box.appendChild(b);
+      });
+    } catch {
+      /* райони — необов'язкові, ручний ввід працює */
+    }
+  }
+
+  qInput.addEventListener("input", () => setFieldError(qInput, $("q-error"), ""));
+  locationInput.addEventListener("input", () => {
+    clearGeo();
+    $("zones").querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+    setFieldError(locationInput, $("loc-error"), "");
+    savePrefs();
+  });
+
+  $("markets").addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip");
+    if (!btn) return;
+    market = btn.dataset.market;
+    $("markets").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === btn));
+    savePrefs();
+  });
+
+  // --- ЕКСПОРТ CSV ---
+  function downloadCsv(filename, rows) {
+    const esc = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+    const csv = "\uFEFF" + rows.map((r) => r.map(esc).join(";")).join("\r\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(a.href);
+      a.remove();
+    }, 100);
+    showToast("⬇️ Файл CSV завантажено");
+  }
+
+  function exportSearchCsv(data) {
+    const header = ["Товар", "Кількість мереж", "Novus (грн)", "АТБ (грн)", "Сільпо (грн)", "Фора (грн)", "Найдешевше у", "Різниця (грн)"];
+    const body = getFilteredRows(data).map((r) => [
+      r.title,
+      r.count,
+      r.cells.novus ? r.cells.novus.price.toFixed(2) : "",
+      r.cells.atb ? r.cells.atb.price.toFixed(2) : "",
+      r.cells.silpo ? r.cells.silpo.price.toFixed(2) : "",
+      r.cells.fora ? r.cells.fora.price.toFixed(2) : "",
+      (r.best || []).map((k) => MARKETS.find((m) => m.key === k)?.short || k).join(", "),
+      r.diff ? r.diff.toFixed(2) : "0.00",
+    ]);
+    const safeName = (data.query || "search").replace(/[^\wа-яіїєґ\-]+/gi, "_");
+    downloadCsv(`marketprice_${safeName}.csv`, [header, ...body]);
+  }
+
+  // --- АНАЛІТИКА ТА ДІАГРАМА ПОШУКУ ---
+  function renderStats(data) {
+    const entries = Object.entries(data.results);
+    const allItems = entries.flatMap(([, v]) => v.items || []);
+    if (!allItems.length) {
+      statsEl.hidden = true;
+      statsEl.replaceChildren();
+      return;
+    }
+
+    const rows = data.rows || [];
+    const commonCount = rows.filter((r) => r.count >= 2).length;
+    const promoCount = allItems.filter((it) => it.old_price).length;
+    const maxDiff = rows.reduce((mx, r) => Math.max(mx, r.diff || 0), 0);
+
+    const marketStats = entries
+      .filter(([, v]) => !v.error && v.items.length)
+      .map(([k, v]) => {
+        const prices = v.items.map((x) => x.price);
+        const avg = prices.reduce((a, b) => a + b, 0) / prices.length;
+        const min = Math.min(...prices);
+        return { key: k, label: MARKETS.find((m) => m.key === k)?.label || k, avg, min, count: prices.length };
+      });
+    const maxAvg = Math.max(...marketStats.map((s) => s.avg), 1);
+
+    statsEl.hidden = false;
+    statsEl.replaceChildren();
+
+    const head = document.createElement("div");
+    head.className = "stats-head";
+    const h = document.createElement("h3");
+    h.className = "stats-title";
+    h.textContent = "📊 Статистика та порівняння середніх цін";
+    head.appendChild(h);
+
+    const kpis = document.createElement("div");
+    kpis.className = "kpi-grid";
+    const kpiData = [
+      { label: "Усього знайдено позицій", val: String(allItems.length) },
+      { label: "Спільних у 2+ мережах", val: String(commonCount) },
+      { label: "Товарів зі знижкою", val: String(promoCount) },
+      { label: "Макс. економія на позиції", val: maxDiff > 0 ? fmt(maxDiff) : "—", accent: maxDiff > 0 },
+    ];
+    kpiData.forEach((k) => {
+      const box = document.createElement("div");
+      box.className = "kpi" + (k.accent ? " kpi-accent" : "");
+      const lb = document.createElement("div");
+      lb.className = "kpi-label";
+      lb.textContent = k.label;
+      const vl = document.createElement("div");
+      vl.className = "kpi-val";
+      vl.textContent = k.val;
+      box.append(lb, vl);
+      kpis.appendChild(box);
+    });
+
+    const chart = document.createElement("div");
+    chart.className = "bar-chart";
+    marketStats.forEach((s) => {
+      const row = document.createElement("div");
+      row.className = "bar-row";
+
+      const lb = document.createElement("div");
+      lb.className = "bar-label";
+      lb.textContent = s.label;
+
+      const track = document.createElement("div");
+      track.className = "bar-track";
+      const fill = document.createElement("div");
+      fill.className = "bar-fill " + s.key;
+      fill.style.width = Math.max(8, Math.round((s.avg / maxAvg) * 100)) + "%";
+      track.appendChild(fill);
+
+      const val = document.createElement("div");
+      val.className = "bar-val";
+      const strong = document.createElement("strong");
+      strong.textContent = fmt(s.avg);
+      val.append("сер. ", strong, ` · від ${s.min.toFixed(0)}`);
+
+      row.append(lb, track, val);
+      chart.appendChild(row);
+    });
+
+    statsEl.append(head, kpis, chart);
+  }
+
+  // --- ФІЛЬТРАЦІЯ ТА СОРТУВАННЯ РЕЗУЛЬТАТІВ ---
+  function rowMatchesFilter(row) {
+    const items = Object.values(row.cells);
+    if (filterText) {
+      const needle = filterText.toLowerCase();
+      const hitTitle = row.title.toLowerCase().includes(needle);
+      const hitCell = items.some((it) => it.name.toLowerCase().includes(needle));
+      if (!hitTitle && !hitCell) return false;
+    }
+    if (onlyStock && !items.some((it) => it.in_stock)) return false;
+    if (onlyPromo && !items.some((it) => it.old_price)) return false;
+    return true;
+  }
+
+  function getFilteredRows(data) {
+    const allRows = data.rows || [];
+    let rows = viewMode === "common" ? allRows.filter((r) => r.count >= 2) : [...allRows];
+    rows = rows.filter(rowMatchesFilter);
+
+    rows.sort((a, b) => {
+      if (sortBy === "price_asc") return a.min - b.min;
+      if (sortBy === "price_desc") return b.min - a.min;
+      if (sortBy === "diff_desc") return (b.diff || 0) - (a.diff || 0) || b.count - a.count;
+      if (sortBy === "name") return a.title.localeCompare(b.title, "uk");
+      return (b.count - a.count) || (a.min - b.min);
+    });
+    return rows;
+  }
+
+  function filterItemsList(items) {
+    return items
+      .filter((it) => {
+        if (filterText && !it.name.toLowerCase().includes(filterText.toLowerCase())) return false;
+        if (onlyStock && !it.in_stock) return false;
+        if (onlyPromo && !it.old_price) return false;
+        return true;
+      })
+      .slice()
+      .sort((a, b) => {
+        if (sortBy === "price_desc") return b.price - a.price;
+        if (sortBy === "name") return a.name.localeCompare(b.name, "uk");
+        return a.price - b.price;
+      });
+  }
+
+  // --- ДОДАВАННЯ ДО СПИСКУ ПОКУПОК (CRUD: CREATE) ---
+  function addFromSearch(title, size, cells) {
+    const prices = {};
+    let bestPrice = 0;
+    MARKETS.forEach((m) => {
+      if (cells[m.key] && cells[m.key].price > 0) {
+        prices[m.key] = cells[m.key].price;
+        if (!bestPrice || cells[m.key].price < bestPrice) bestPrice = cells[m.key].price;
+      }
+    });
+    const fullName = size && !title.toLowerCase().includes(size.toLowerCase()) ? `${title} (${size})` : title;
+    const existing = cart.find((it) => it.name.toLowerCase() === fullName.toLowerCase());
+    if (existing) {
+      existing.qty = Math.min(99, (existing.qty || 1) + 1);
+      if (Object.keys(prices).length) existing.prices = prices;
+      if (bestPrice) existing.price = bestPrice;
+      showToast(`➕ Кількість «${fullName.slice(0, 28)}» збільшено до ${existing.qty}`);
+    } else {
+      cart.unshift({
+        id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        name: fullName.slice(0, 80),
+        qty: 1,
+        price: bestPrice,
+        prices,
+        note: "",
+        done: false,
+        createdAt: Date.now(),
+      });
+      showToast(`✅ Додано до списку покупок`);
+    }
+    saveCart();
+  }
+
+  function findRowSize(row) {
+    for (const m of MARKETS) {
+      const cell = row.cells[m.key];
+      if (cell && cell.size) return cell.size;
+    }
+    return "";
+  }
+
+  function renderToolbar(data) {
+    const allItemsCount = Object.values(data.results).reduce((s, v) => s + (v.items?.length || 0), 0);
+    if (!allItemsCount) {
+      toolbarEl.hidden = true;
+      toolbarEl.replaceChildren();
+      return;
+    }
+
+    const keys = Object.keys(data.results);
+    const multiMarket = keys.length > 1;
+    const rows = data.rows || [];
+    const commonCount = rows.filter((r) => r.count >= 2).length;
+
+    toolbarEl.hidden = false;
+    toolbarEl.replaceChildren();
+
+    const top = document.createElement("div");
+    top.className = "toolbar-top";
+
+    if (multiMarket) {
+      const chips = document.createElement("div");
+      chips.className = "chips";
+      [
+        { id: "common", label: `🤝 Спільні (${commonCount})` },
+        { id: "all_rows", label: `📋 Усі в таблиці (${rows.length})` },
+        { id: "cards", label: "🗂️ По магазинах" },
+      ].forEach((m) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip" + (viewMode === m.id ? " active" : "");
+        b.textContent = m.label;
+        b.addEventListener("click", () => {
+          viewMode = m.id;
+          render(lastData);
+        });
+        chips.appendChild(b);
+      });
+      top.appendChild(chips);
+    }
+
+    const legend = document.createElement("div");
+    legend.className = "legend";
+    const dot = document.createElement("span");
+    dot.className = "legend-dot";
+    const legText = document.createElement("span");
+    legText.textContent = "Червоним виділено найдешевшу ціну";
+    legend.append(dot, legText);
+    top.appendChild(legend);
+
+    // Контроли фільтрації, сортування та експорту
+    const controls = document.createElement("div");
+    controls.className = "controls-bar";
+
+    const fInput = document.createElement("input");
+    fInput.type = "text";
+    fInput.className = "mini-input";
+    fInput.placeholder = "🔍 Фільтр за назвою або брендом…";
+    fInput.value = filterText;
+    fInput.addEventListener("input", () => {
+      filterText = fInput.value.trim();
+      renderBodyOnly(lastData);
+    });
+
+    const sSel = document.createElement("select");
+    sSel.className = "mini-select";
+    sSel.setAttribute("aria-label", "Сортування");
+    const sortOptions = multiMarket
+      ? [
+          ["matches", "Сортування: за збігами"],
+          ["price_asc", "Найдешевші спочатку"],
+          ["price_desc", "Найдорожчі спочатку"],
+          ["diff_desc", "Найбільша економія"],
+          ["name", "За назвою (А–Я)"],
+        ]
+      : [
+          ["price_asc", "Найдешевші спочатку"],
+          ["price_desc", "Найдорожчі спочатку"],
+          ["name", "За назвою (А–Я)"],
+        ];
+    sortOptions.forEach(([val, text]) => {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = text;
+      if (sortBy === val) opt.selected = true;
+      sSel.appendChild(opt);
+    });
+    sSel.addEventListener("change", () => {
+      sortBy = sSel.value;
+      renderBodyOnly(lastData);
+    });
+
+    const mkCheck = (label, checked, onChange) => {
+      const lb = document.createElement("label");
+      lb.className = "check-pill";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = checked;
+      cb.addEventListener("change", () => onChange(cb.checked));
+      lb.append(cb, document.createTextNode(label));
+      return lb;
+    };
+
+    const expBtn = document.createElement("button");
+    expBtn.type = "button";
+    expBtn.className = "chip";
+    expBtn.textContent = "⬇️ Експорт CSV";
+    expBtn.addEventListener("click", () => exportSearchCsv(lastData));
+
+    controls.append(
+      fInput,
+      sSel,
+      mkCheck("🟢 В наявності", onlyStock, (v) => { onlyStock = v; renderBodyOnly(lastData); }),
+      mkCheck("🏷️ Зі знижкою", onlyPromo, (v) => { onlyPromo = v; renderBodyOnly(lastData); }),
+      expBtn
+    );
+
+    toolbarEl.append(top, controls);
+  }
+
+  function buildCell(it, isBest, diff) {
+    const td = document.createElement("td");
+    if (!it) {
+      td.className = "cell-empty";
+      td.textContent = "—";
+      return td;
+    }
+    if (isBest) td.classList.add("cell-best");
+    if (!it.in_stock) td.classList.add("cell-out");
+
+    const url = safeUrl(it.url);
+    const wrap = document.createElement(url ? "a" : "div");
+    wrap.className = "cell-link";
+    if (url) {
+      wrap.href = url;
+      wrap.target = "_blank";
+      wrap.rel = "noopener noreferrer";
+    }
+    wrap.title = it.name;
+
+    const priceLine = document.createElement("div");
+    const price = document.createElement("span");
+    price.className = "cell-price";
+    price.textContent = fmt(it.price);
+    priceLine.appendChild(price);
+
+    if (it.old_price) {
+      const old = document.createElement("span");
+      old.className = "cell-old";
+      old.textContent = fmt(it.old_price);
+      priceLine.appendChild(old);
+    }
+    wrap.appendChild(priceLine);
+
+    if (isBest) {
+      const badge = document.createElement("div");
+      badge.className = "badge-cheap";
+      badge.textContent = diff > 0 ? `🔥 дешевше на ${fmt(diff)}` : "🔥 найдешевше";
+      wrap.appendChild(badge);
+    }
+
+    const sub = document.createElement("div");
+    sub.className = "cell-name";
+    sub.textContent = it.name + (it.size ? ` · ${it.size}` : "");
+    wrap.appendChild(sub);
+
+    td.appendChild(wrap);
+    return td;
+  }
+
+  function renderTable(data) {
+    resultsEl.className = "results";
+    const allRows = data.rows || [];
+    const rows = getFilteredRows(data);
+
+    if (!rows.length) {
+      const card = document.createElement("div");
+      card.className = "card";
+      card.style.textAlign = "center";
+      const msg = document.createElement("p");
+      msg.textContent = viewMode === "common" && !filterText && !onlyPromo
+        ? "Однакових товарів одночасно у кількох мережах за цим запитом не знайдено."
+        : "За обраними фільтрами товарів не знайдено.";
+      card.appendChild(msg);
+      if (viewMode === "common" && allRows.length) {
+        const switchBtn = document.createElement("button");
+        switchBtn.type = "button";
+        switchBtn.className = "chip active";
+        switchBtn.textContent = `📋 Показати всі знайдені (${allRows.length})`;
+        switchBtn.addEventListener("click", () => {
+          viewMode = "all_rows";
+          render(lastData);
+        });
+        card.appendChild(switchBtn);
+      }
+      resultsEl.appendChild(card);
+      return;
+    }
+
+    const card = document.createElement("div");
+    card.className = "table-card";
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+
+    const table = document.createElement("table");
+    table.className = "cmp-table";
+
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    const thTitle = document.createElement("th");
+    thTitle.className = "col-title";
+    thTitle.textContent = "Товар";
+    hr.appendChild(thTitle);
+
+    MARKETS.forEach((m) => {
+      const th = document.createElement("th");
+      th.className = "col-" + m.key;
+      const info = data.results[m.key];
+      th.appendChild(document.createTextNode(m.label));
+      if (info && info.store) {
+        const st = document.createElement("span");
+        st.className = "th-store";
+        st.textContent = info.error ? "⚠️ недоступно" : info.store;
+        th.appendChild(st);
+      }
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+
+    const tbody = document.createElement("tbody");
+    table.append(thead, tbody);
+    wrap.appendChild(table);
+    card.appendChild(wrap);
+
+    let shown = 0;
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "more";
+
+    const appendRows = () => {
+      rows.slice(shown, shown + ROW_PAGE).forEach((row) => {
+        const tr = document.createElement("tr");
+        const tdTitle = document.createElement("td");
+
+        const titleEl = document.createElement("div");
+        titleEl.className = "row-title";
+        titleEl.textContent = row.title;
+        const size = findRowSize(row);
+        if (size && !row.title.toLowerCase().includes(size.toLowerCase())) {
+          const pill = document.createElement("span");
+          pill.className = "size-pill";
+          pill.textContent = size;
+          titleEl.appendChild(pill);
+        }
+
+        const meta = document.createElement("div");
+        meta.className = "row-meta";
+        const spanMeta = document.createElement("span");
+        spanMeta.textContent = row.count > 1
+          ? `Є у ${row.count} мережах` + (row.diff > 0 ? ` · економія ${fmt(row.diff)}` : "")
+          : "Лише в 1 мережі";
+
+        const addBtn = document.createElement("button");
+        addBtn.type = "button";
+        addBtn.className = "btn-add-mini";
+        addBtn.textContent = "+ До списку";
+        addBtn.addEventListener("click", () => addFromSearch(row.title, size, row.cells));
+
+        meta.append(spanMeta, addBtn);
+        tdTitle.append(titleEl, meta);
+        tr.appendChild(tdTitle);
+
+        const bestSet = new Set(row.best || []);
+        MARKETS.forEach((m) => {
+          tr.appendChild(buildCell(row.cells[m.key], bestSet.has(m.key), row.diff || 0));
+        });
+        tbody.appendChild(tr);
+      });
+
+      shown = Math.min(shown + ROW_PAGE, rows.length);
+      if (shown >= rows.length) moreBtn.remove();
+      else moreBtn.textContent = `➕ Показати ще (${rows.length - shown})`;
+    };
+
+    moreBtn.addEventListener("click", appendRows);
+    card.appendChild(moreBtn);
+    appendRows();
+    resultsEl.appendChild(card);
+  }
+
+  function itemNode(marketKey, it, isBest) {
+    const row = document.createElement("div");
+    row.className = "item" + (it.in_stock ? "" : " out") + (isBest ? " best" : "");
+
+    const url = safeUrl(it.url);
+    const main = document.createElement(url ? "a" : "div");
+    main.className = "item-main";
+    if (url) {
+      main.href = url;
+      main.target = "_blank";
+      main.rel = "noopener noreferrer";
+    }
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = it.name + (it.size ? ` · ${it.size}` : "");
+    const priceRow = document.createElement("div");
+    priceRow.className = "price-row";
+    const price = document.createElement("span");
+    price.className = "price";
+    price.textContent = fmt(it.price);
+    priceRow.appendChild(price);
+    if (it.old_price) {
+      const old = document.createElement("span");
+      old.className = "old";
+      old.textContent = fmt(it.old_price);
+      priceRow.appendChild(old);
+    }
+    if (isBest) {
+      const badge = document.createElement("span");
+      badge.className = "badge-best";
+      badge.textContent = "найдешевше";
+      priceRow.appendChild(badge);
+    }
+    main.append(name, priceRow);
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "btn-add-mini";
+    addBtn.textContent = "+";
+    addBtn.title = "Додати до списку покупок";
+    addBtn.addEventListener("click", () => addFromSearch(it.name, it.size, { [marketKey]: it }));
+
+    row.append(main, addBtn);
+    return row;
+  }
+
+  function marketNode(key, data, cheapestKey) {
+    const box = document.createElement("article");
+    box.className = "market " + key;
+    const h = document.createElement("h2");
+    h.textContent = data.title;
+    const st = document.createElement("div");
+    st.className = "store";
+    st.textContent = data.store;
+    box.append(h, st);
+
+    if (data.error) {
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = "⚠️ Мережа тимчасово недоступна";
+      box.appendChild(e);
+      return box;
+    }
+
+    const items = filterItemsList(data.items || []);
+    if (!items.length) {
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = data.items.length ? "За фільтром порожньо" : "Нічого не знайдено";
+      box.appendChild(e);
+      return box;
+    }
+
+    let shown = 0;
+    const list = document.createElement("div");
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "more";
+    const renderMore = () => {
+      items.slice(shown, shown + CARD_PAGE).forEach((it, i) => {
+        list.appendChild(itemNode(key, it, key === cheapestKey && shown + i === 0));
+      });
+      shown = Math.min(shown + CARD_PAGE, items.length);
+      if (shown >= items.length) moreBtn.remove();
+      else moreBtn.textContent = `➕ Показати ще (${items.length - shown})`;
+    };
+    moreBtn.addEventListener("click", renderMore);
+    box.append(list, moreBtn);
+    renderMore();
+    return box;
+  }
+
+  function renderCards(data) {
+    resultsEl.className = "results grid";
+    let cheapestKey = null;
+    let best = Infinity;
+    const keys = Object.keys(data.results);
+    if (keys.length > 1) {
+      Object.entries(data.results).forEach(([k, v]) => {
+        const list = filterItemsList(v.items || []);
+        if (!v.error && list.length && list[0].price < best) {
+          best = list[0].price;
+          cheapestKey = k;
+        }
+      });
+    }
+    Object.entries(data.results).forEach(([k, v]) => resultsEl.appendChild(marketNode(k, v, cheapestKey)));
+  }
+
+  function renderBodyOnly(data) {
+    if (!data) return;
+    resultsEl.replaceChildren();
+    const multiMarket = Object.keys(data.results).length > 1;
+    if (!multiMarket || viewMode === "cards") {
+      renderCards(data);
+    } else {
+      renderTable(data);
+    }
+  }
+
+  function render(data) {
+    if (!data) return;
+    renderStats(data);
+    renderToolbar(data);
+    renderBodyOnly(data);
+  }
+
+  // --- ПОШУК (ІЗ ВАЛІДАЦІЄЮ) ---
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = qInput.value.trim();
+    const loc = locationInput.value.trim();
+
+    let hasErr = false;
+    if (q.length < 2) {
+      setFieldError(qInput, $("q-error"), "Введіть назву товару (щонайменше 2 символи).");
+      hasErr = true;
+    } else {
+      setFieldError(qInput, $("q-error"), "");
+    }
+
+    if (loc && !userCoords && (loc.length < 2 || /^\d+$/.test(loc))) {
+      setFieldError(locationInput, $("loc-error"), "Введіть хоча б 2 літери назви вулиці чи району або залиште поле порожнім.");
+      hasErr = true;
+    } else {
+      setFieldError(locationInput, $("loc-error"), "");
+    }
+
+    if (hasErr) {
+      setStatus("Перевірте заповнення форми вище.", true);
+      return;
+    }
+
+    const btn = $("submit");
+    btn.disabled = true;
+    aiHintEl.hidden = true;
+    aiHintEl.textContent = "";
+    statsEl.hidden = true;
+    toolbarEl.hidden = true;
+    resultsEl.replaceChildren();
+    setStatus("🔎 Шукаю та аналізую запит…");
+
+    try {
+      const params = new URLSearchParams({ q, location: loc, market });
+      if (userCoords) {
+        params.set("lat", String(userCoords.lat));
+        params.set("lon", String(userCoords.lon));
+      }
+      const r = await fetch("/api/search?" + params);
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || "Помилка сервера");
+      lastData = data;
+      pushHistory(q);
+
+      if (data.ai && data.ai.hint) {
+        aiHintEl.textContent = data.ai.hint;
+        aiHintEl.hidden = false;
+      }
+
+      const rows = data.rows || [];
+      const commonCount = rows.filter((row) => row.count >= 2).length;
+      const multiMarket = Object.keys(data.results).length > 1;
+      viewMode = multiMarket ? (commonCount > 0 ? "common" : "all_rows") : "cards";
+      sortBy = multiMarket ? "matches" : "price_asc";
+      filterText = "";
+      onlyStock = false;
+      onlyPromo = false;
+
+      render(data);
+      const total = Object.values(data.results).reduce((s, v) => s + v.items.length, 0);
+      if (!total) {
+        setStatus("Нічого не знайдено. Спробуйте іншу назву.");
+      } else if (multiMarket) {
+        setStatus(`Знайдено позицій: ${total} · однакових у кількох мережах: ${commonCount}.`);
+      } else {
+        setStatus(`Знайдено товарів: ${total}. Відсортовано від найдешевших.`);
+      }
+    } catch (err) {
+      setStatus("❌ " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // --- СПИСОК ПОКУПОК (CRUD + LOCALSTORAGE + РОЗРАХУНКИ) ---
+  function updateCartBadge() {
+    $("cart-badge").textContent = String(cart.length);
+  }
+
+  function saveCart() {
+    saveLS(LS_CART, cart);
+    updateCartBadge();
+    if (!$("panel-cart").hidden) renderCart();
+  }
+
+  function resetCartForm() {
+    $("cart-edit-id").value = "";
+    $("cart-form-title").textContent = "➕ Додати товар до списку покупок";
+    $("cart-save-btn").textContent = "💾 Зберегти у список";
+    $("cart-cancel-edit").hidden = true;
+    $("cart-name").value = "";
+    $("cart-qty").value = "1";
+    $("cart-price").value = "";
+    $("cart-note").value = "";
+    setFieldError($("cart-name"), $("cart-name-err"), "");
+    setFieldError($("cart-qty"), $("cart-qty-err"), "");
+    setFieldError($("cart-price"), $("cart-price-err"), "");
+  }
+
+  $("cart-name").addEventListener("input", () => setFieldError($("cart-name"), $("cart-name-err"), ""));
+  $("cart-qty").addEventListener("input", () => setFieldError($("cart-qty"), $("cart-qty-err"), ""));
+  $("cart-price").addEventListener("input", () => setFieldError($("cart-price"), $("cart-price-err"), ""));
+  $("cart-cancel-edit").addEventListener("click", resetCartForm);
+
+  $("cart-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = $("cart-name").value.trim();
+    const qtyRaw = $("cart-qty").value.trim();
+    const priceRaw = $("cart-price").value.trim();
+    const note = $("cart-note").value.trim();
+
+    let ok = true;
+    if (name.length < 2) {
+      setFieldError($("cart-name"), $("cart-name-err"), "Введіть назву товару (мінімум 2 символи).");
+      ok = false;
+    }
+    const qty = Number(qtyRaw);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 99) {
+      setFieldError($("cart-qty"), $("cart-qty-err"), "Кількість має бути цілим числом від 1 до 99.");
+      ok = false;
+    }
+    let price = 0;
+    if (priceRaw !== "") {
+      price = Number(priceRaw);
+      if (Number.isNaN(price) || price < 0 || price > 99999) {
+        setFieldError($("cart-price"), $("cart-price-err"), "Введіть коректну ціну від 0 до 99999.");
+        ok = false;
+      }
+    }
+    if (!ok) return;
+
+    const editId = $("cart-edit-id").value;
+    if (editId) {
+      const target = cart.find((x) => x.id === editId);
+      if (target) {
+        target.name = name;
+        target.qty = qty;
+        target.price = price;
+        target.note = note;
+        showToast("✏️ Запис оновлено");
+      }
+    } else {
+      cart.unshift({
+        id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        name,
+        qty,
+        price,
+        prices: {},
+        note,
+        done: false,
+        createdAt: Date.now(),
+      });
+      showToast("✅ Товар додано до списку");
+    }
+
+    resetCartForm();
+    saveCart();
+  });
+
+  function renderCartSummary() {
+    const sumEl = $("cart-summary");
+    if (!cart.length) {
+      sumEl.hidden = true;
+      sumEl.replaceChildren();
+      return;
+    }
+
+    const totalQty = cart.reduce((s, it) => s + (it.qty || 1), 0);
+    const doneCount = cart.filter((it) => it.done).length;
+
+    let optimalSum = 0;
+    let maxSum = 0;
+    const byMarket = { novus: 0, atb: 0, silpo: 0, fora: 0 };
+    const marketHits = { novus: 0, atb: 0, silpo: 0, fora: 0 };
+
+    cart.forEach((it) => {
+      const q = it.qty || 1;
+      const pMap = it.prices || {};
+      const vals = Object.values(pMap).filter((v) => v > 0);
+      const low = vals.length ? Math.min(...vals) : (it.price || 0);
+      const high = vals.length ? Math.max(...vals) : (it.price || 0);
+      optimalSum += low * q;
+      maxSum += high * q;
+
+      MARKETS.forEach((m) => {
+        if (pMap[m.key] > 0) {
+          byMarket[m.key] += pMap[m.key] * q;
+          marketHits[m.key] += 1;
+        } else if (it.price > 0) {
+          byMarket[m.key] += it.price * q;
+        }
+      });
+    });
+
+    const saving = Math.max(0, maxSum - optimalSum);
+    sumEl.hidden = false;
+    sumEl.replaceChildren();
+
+    const head = document.createElement("div");
+    head.className = "stats-head";
+    const h = document.createElement("h3");
+    h.className = "stats-title";
+    h.textContent = "🧮 Розрахунок вартості списку покупок";
+    head.appendChild(h);
+
+    const kpis = document.createElement("div");
+    kpis.className = "kpi-grid";
+    [
+      { label: "Позицій / Одиниць", val: `${cart.length} / ${totalQty} шт` },
+      { label: "Відмічено купленими", val: `${doneCount} з ${cart.length}` },
+      { label: "Оптимальний кошик", val: optimalSum > 0 ? fmt(optimalSum) : "—" },
+      { label: "Економія на виборі мереж", val: saving > 0 ? fmt(saving) : "—", accent: saving > 0 },
+    ].forEach((k) => {
+      const box = document.createElement("div");
+      box.className = "kpi" + (k.accent ? " kpi-accent" : "");
+      const lb = document.createElement("div");
+      lb.className = "kpi-label";
+      lb.textContent = k.label;
+      const vl = document.createElement("div");
+      vl.className = "kpi-val";
+      vl.textContent = k.val;
+      box.append(lb, vl);
+      kpis.appendChild(box);
+    });
+
+    const hasMarketBreakdown = Object.values(marketHits).some((c) => c > 0);
+    sumEl.append(head, kpis);
+
+    if (hasMarketBreakdown && optimalSum > 0) {
+      const maxM = Math.max(...Object.values(byMarket), 1);
+      const chart = document.createElement("div");
+      chart.className = "bar-chart";
+      MARKETS.forEach((m) => {
+        const valNum = byMarket[m.key];
+        if (!valNum) return;
+        const row = document.createElement("div");
+        row.className = "bar-row";
+        const lb = document.createElement("div");
+        lb.className = "bar-label";
+        lb.textContent = m.label;
+        const track = document.createElement("div");
+        track.className = "bar-track";
+        const fill = document.createElement("div");
+        fill.className = "bar-fill " + m.key;
+        fill.style.width = Math.max(10, Math.round((valNum / maxM) * 100)) + "%";
+        track.appendChild(fill);
+        const val = document.createElement("div");
+        val.className = "bar-val";
+        const strong = document.createElement("strong");
+        strong.textContent = fmt(valNum);
+        val.append(strong);
+        row.append(lb, track, val);
+        chart.appendChild(row);
+      });
+      sumEl.appendChild(chart);
+    }
+  }
+
+  function renderCart() {
+    renderCartSummary();
+    const listEl = $("cart-items");
+    listEl.replaceChildren();
+    $("cart-footer-actions").hidden = cart.length === 0;
+
+    let visible = cart.filter((it) => {
+      if (cartFilter === "active" && it.done) return false;
+      if (cartFilter === "done" && !it.done) return false;
+      if (cartQuery && !it.name.toLowerCase().includes(cartQuery.toLowerCase()) &&
+          !(it.note || "").toLowerCase().includes(cartQuery.toLowerCase())) return false;
+      return true;
+    });
+
+    visible = visible.slice().sort((a, b) => {
+      if (cartSort === "name") return a.name.localeCompare(b.name, "uk");
+      if (cartSort === "price_asc") return (a.price || 0) - (b.price || 0);
+      if (cartSort === "price_desc") return (b.price || 0) - (a.price || 0);
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
+
+    if (!visible.length) {
+      const empty = document.createElement("div");
+      empty.className = "cart-empty";
+      empty.textContent = cart.length
+        ? "За цим фільтром записів немає."
+        : "Список покупок порожній. Додайте товар вручну вище або кнопкою «+ До списку» у результатах пошуку.";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    visible.forEach((it) => {
+      const row = document.createElement("div");
+      row.className = "cart-row" + (it.done ? " done" : "");
+
+      const left = document.createElement("div");
+      left.className = "cart-left";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "cart-check";
+      cb.checked = !!it.done;
+      cb.setAttribute("aria-label", "Позначити купленим");
+      cb.addEventListener("change", () => {
+        it.done = cb.checked;
+        saveCart();
+      });
+
+      const info = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "cart-row-title";
+      title.textContent = it.name;
+      info.appendChild(title);
+
+      if (it.note) {
+        const note = document.createElement("div");
+        note.className = "cart-row-note";
+        note.textContent = "📌 " + it.note;
+        info.appendChild(note);
+      }
+
+      const pEntries = Object.entries(it.prices || {}).filter(([, p]) => p > 0);
+      if (pEntries.length) {
+        const low = Math.min(...pEntries.map(([, p]) => p));
+        const pBox = document.createElement("div");
+        pBox.className = "cart-row-prices";
+        MARKETS.forEach((m) => {
+          const val = (it.prices || {})[m.key];
+          if (!val) return;
+          const tag = document.createElement("span");
+          tag.className = "price-tag" + (pEntries.length > 1 && val === low ? " best" : "");
+          tag.textContent = `${m.short}: ${val.toFixed(2)}`;
+          pBox.appendChild(tag);
+        });
+        info.appendChild(pBox);
+      }
+
+      left.append(cb, info);
+
+      const right = document.createElement("div");
+      right.className = "cart-right";
+
+      const stepper = document.createElement("div");
+      stepper.className = "qty-stepper";
+      const minus = document.createElement("button");
+      minus.type = "button";
+      minus.textContent = "−";
+      minus.title = "Зменшити";
+      minus.addEventListener("click", () => {
+        if ((it.qty || 1) > 1) {
+          it.qty -= 1;
+          saveCart();
+        }
+      });
+      const qSpan = document.createElement("span");
+      qSpan.textContent = String(it.qty || 1);
+      const plus = document.createElement("button");
+      plus.type = "button";
+      plus.textContent = "+";
+      plus.title = "Збільшити";
+      plus.addEventListener("click", () => {
+        it.qty = Math.min(99, (it.qty || 1) + 1);
+        saveCart();
+      });
+      stepper.append(minus, qSpan, plus);
+
+      const lineSum = document.createElement("div");
+      lineSum.className = "cart-line-total";
+      const unitPrice = it.price || 0;
+      lineSum.textContent = unitPrice > 0 ? fmt(unitPrice * (it.qty || 1)) : "—";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "icon-btn";
+      editBtn.textContent = "✏️";
+      editBtn.title = "Редагувати";
+      editBtn.addEventListener("click", () => {
+        $("cart-edit-id").value = it.id;
+        $("cart-form-title").textContent = "✏️ Редагувати запис";
+        $("cart-save-btn").textContent = "💾 Зберегти зміни";
+        $("cart-cancel-edit").hidden = false;
+        $("cart-name").value = it.name;
+        $("cart-qty").value = String(it.qty || 1);
+        $("cart-price").value = it.price > 0 ? String(it.price) : "";
+        $("cart-note").value = it.note || "";
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        $("cart-name").focus();
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "icon-btn del";
+      delBtn.textContent = "🗑️";
+      delBtn.title = "Видалити";
+      delBtn.addEventListener("click", () => {
+        if ($("cart-edit-id").value === it.id) resetCartForm();
+        cart = cart.filter((x) => x.id !== it.id);
+        saveCart();
+        showToast("🗑️ Запис видалено");
+      });
+
+      right.append(stepper, lineSum, editBtn, delBtn);
+      row.append(left, right);
+      listEl.appendChild(row);
+    });
+  }
+
+  $("cart-filter-chips").addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip");
+    if (!btn) return;
+    cartFilter = btn.dataset.cfilter;
+    $("cart-filter-chips").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === btn));
+    renderCart();
+  });
+  $("cart-search").addEventListener("input", () => {
+    cartQuery = $("cart-search").value.trim();
+    renderCart();
+  });
+  $("cart-sort").addEventListener("change", () => {
+    cartSort = $("cart-sort").value;
+    renderCart();
+  });
+  $("cart-clear-done").addEventListener("click", () => {
+    const before = cart.length;
+    cart = cart.filter((x) => !x.done);
+    if (cart.length !== before) {
+      saveCart();
+      showToast("🧹 Куплені позиції видалено");
+    }
+  });
+  $("cart-clear-all").addEventListener("click", () => {
+    if (!cart.length) return;
+    if (confirm("Видалити всі товари зі списку покупок?")) {
+      cart = [];
+      resetCartForm();
+      saveCart();
+      showToast("🗑️ Список очищено");
+    }
+  });
+  $("cart-export-csv").addEventListener("click", () => {
+    if (!cart.length) return;
+    const header = ["Назва", "Кількість", "Ціна (грн)", "Сума (грн)", "Статус", "Примітка"];
+    const body = cart.map((it) => [
+      it.name,
+      it.qty || 1,
+      (it.price || 0).toFixed(2),
+      ((it.price || 0) * (it.qty || 1)).toFixed(2),
+      it.done ? "Куплено" : "Потрібно купити",
+      it.note || "",
+    ]);
+    downloadCsv("marketprice_shopping_list.csv", [header, ...body]);
+  });
+
+  // --- ІНІЦІАЛІЗАЦІЯ ТА PWA ---
+  updateCartBadge();
+  renderHistory();
+  loadZones();
+  if (prefs.activeTab === "cart") switchTab("cart");
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  let deferredPrompt = null;
+  const installBtn = $("install-btn");
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    if (installBtn) installBtn.hidden = false;
+  });
+  if (installBtn) {
+    installBtn.addEventListener("click", async () => {
+      if (!deferredPrompt) return;
+      deferredPrompt.prompt();
+      const res = await deferredPrompt.userChoice;
+      if (res && res.outcome === "accepted") installBtn.hidden = true;
+      deferredPrompt = null;
+    });
+  }
+  window.addEventListener("appinstalled", () => {
+    if (installBtn) installBtn.hidden = true;
+    deferredPrompt = null;
+  });
+})();

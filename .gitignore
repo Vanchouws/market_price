@@ -1,0 +1,7 @@
+.env
+venv/
+__pycache__/
+*.pyc
+response.json
+novus_dump.html
+atb_stores.json

@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#2563eb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="MarketPrice">
+  <title>MarketPrice Kyiv — порівняння цін у супермаркетах</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="hero">
+    <h1>🛒 MarketPrice Kyiv</h1>
+    <p>Порівнюй ціни в Novus, АТБ, Сільпо та Фора поруч із твоїм домом</p>
+    <button type="button" id="install-btn" class="install-btn" hidden>📲 Встановити як додаток</button>
+  </header>
+
+  <main class="container">
+    <nav class="tabs" role="tablist" aria-label="Розділи">
+      <button type="button" id="tab-btn-search" class="tab active" role="tab" aria-selected="true">
+        🔎 Пошук та порівняння
+      </button>
+      <button type="button" id="tab-btn-cart" class="tab" role="tab" aria-selected="false">
+        📝 Список покупок <span id="cart-badge" class="badge-count">0</span>
+      </button>
+    </nav>
+
+    <!-- ВКЛАДКА 1: ПОШУК ТА ПОРІВНЯННЯ -->
+    <section id="panel-search">
+      <section class="card">
+        <form id="search-form" autocomplete="off" novalidate>
+          <label for="q">Що шукаємо?</label>
+          <input id="q" name="q" type="text" maxlength="80" placeholder="Наприклад: молоко, морозиво, кола мармелад">
+          <div id="q-error" class="field-error" hidden></div>
+
+          <div id="history-wrap" class="history-wrap" hidden>
+            <span class="history-label">🕒 Нещодавні:</span>
+            <div id="history-chips" class="chips"></div>
+          </div>
+
+          <label>Район, метро або геолокація</label>
+          <div id="zones" class="chips" role="group" aria-label="Популярні райони">
+            <button type="button" id="geo-btn" class="chip chip-geo">📍 Моя геолокація</button>
+          </div>
+          <div id="geo-info" class="geo-info" hidden></div>
+          <input id="location" name="location" type="text" maxlength="80"
+                 placeholder="або введіть вулицю / район вручну (Бажана, КПІ, Оболонь…)">
+          <div id="loc-error" class="field-error" hidden></div>
+
+          <label>Мережа</label>
+          <div id="markets" class="chips" role="group" aria-label="Мережа">
+            <button type="button" class="chip active" data-market="all">⚖️ Усі 4</button>
+            <button type="button" class="chip" data-market="novus">🟢 Novus</button>
+            <button type="button" class="chip" data-market="atb">🔵 АТБ</button>
+            <button type="button" class="chip" data-market="silpo">🟠 Сільпо</button>
+            <button type="button" class="chip" data-market="fora">🔴 Фора</button>
+          </div>
+
+          <button id="submit" class="primary" type="submit">🔎 Знайти ціни</button>
+        </form>
+      </section>
+
+      <section id="status" class="status" aria-live="polite"></section>
+      <div id="ai-hint" class="ai-hint" hidden></div>
+      <section id="stats-panel" class="stats-card" hidden></section>
+      <section id="toolbar" class="toolbar" hidden></section>
+      <section id="results" class="results"></section>
+    </section>
+
+    <!-- ВКЛАДКА 2: СПИСОК ПОКУПОК (CRUD + LOCALSTORAGE) -->
+    <section id="panel-cart" hidden>
+      <section class="card">
+        <h2 id="cart-form-title" class="section-title">➕ Додати товар до списку покупок</h2>
+        <form id="cart-form" class="cart-form" autocomplete="off" novalidate>
+          <input type="hidden" id="cart-edit-id" value="">
+          <div class="form-grid">
+            <div class="field">
+              <label for="cart-name">Назва товару *</label>
+              <input id="cart-name" type="text" maxlength="80" placeholder="Наприклад: Молоко Селянське 2.5% 900г">
+              <div id="cart-name-err" class="field-error" hidden></div>
+            </div>
+            <div class="field field-sm">
+              <label for="cart-qty">Кількість *</label>
+              <input id="cart-qty" type="number" min="1" max="99" step="1" value="1">
+              <div id="cart-qty-err" class="field-error" hidden></div>
+            </div>
+            <div class="field field-sm">
+              <label for="cart-price">Орієнт. ціна, грн</label>
+              <input id="cart-price" type="number" min="0" max="99999" step="0.01" placeholder="0.00">
+              <div id="cart-price-err" class="field-error" hidden></div>
+            </div>
+          </div>
+          <div class="field">
+            <label for="cart-note">Примітка або магазин</label>
+            <input id="cart-note" type="text" maxlength="60" placeholder="Наприклад: по акції, біля дому">
+          </div>
+          <div class="form-actions">
+            <button type="submit" id="cart-save-btn" class="primary btn-inline">💾 Зберегти у список</button>
+            <button type="button" id="cart-cancel-edit" class="chip" hidden>✖ Скасувати редагування</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="cart-summary" class="stats-card" hidden></section>
+
+      <section class="card cart-list-card">
+        <div class="cart-controls">
+          <div id="cart-filter-chips" class="chips">
+            <button type="button" class="chip active" data-cfilter="all">Усі</button>
+            <button type="button" class="chip" data-cfilter="active">Не куплені</button>
+            <button type="button" class="chip" data-cfilter="done">Куплені</button>
+          </div>
+          <div class="cart-right-controls">
+            <input id="cart-search" type="text" class="mini-input" placeholder="🔍 Фільтр у списку…">
+            <select id="cart-sort" class="mini-select" aria-label="Сортування списку">
+              <option value="newest">Спочатку нові</option>
+              <option value="name">За назвою (А–Я)</option>
+              <option value="price_asc">Найдешевші спочатку</option>
+              <option value="price_desc">Найдорожчі спочатку</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="cart-items" class="cart-items"></div>
+
+        <div id="cart-footer-actions" class="cart-footer-actions" hidden>
+          <button type="button" id="cart-export-csv" class="chip">⬇️ Експорт списку CSV</button>
+          <button type="button" id="cart-clear-done" class="chip">🧹 Видалити куплені</button>
+          <button type="button" id="cart-clear-all" class="chip chip-danger">🗑️ Очистити все</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <footer class="footer">MarketPrice Kyiv · дані беруться з публічних API мереж</footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>
