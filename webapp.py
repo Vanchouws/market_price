@@ -23,7 +23,8 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 
 BASE_DIR = Path(__file__).parent
-STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR = BASE_DIR / "static" if (BASE_DIR / "static").is_dir() else BASE_DIR
+_ALLOWED_STATIC = {"style.css", "app.js", "icon-192.png", "icon-512.png", "manifest.webmanifest", "sw.js"}
 
 MARKETS = ("novus", "atb", "silpo", "fora")
 MARKET_TITLES = {"novus": "Novus", "atb": "АТБ", "silpo": "Сільпо", "fora": "Фора"}
@@ -221,6 +222,13 @@ async def health(request: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
 
+async def static_fallback(request: web.Request) -> web.StreamResponse:
+    name = request.match_info.get("name", "")
+    if name not in _ALLOWED_STATIC or not (STATIC_DIR / name).is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(STATIC_DIR / name)
+
+
 def create_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", index)
@@ -231,7 +239,10 @@ def create_app() -> web.Application:
     app.router.add_get("/api/stores", api_stores)
     app.router.add_get("/api/nearest", api_nearest)
     app.router.add_get("/api/search", api_search)
-    app.router.add_static("/static/", STATIC_DIR, show_index=False)
+    if (BASE_DIR / "static").is_dir():
+        app.router.add_static("/static/", STATIC_DIR, show_index=False)
+    else:
+        app.router.add_get("/static/{name}", static_fallback)
     return app
 
 
