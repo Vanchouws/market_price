@@ -52,6 +52,8 @@ class SilpoParser:
 
                 slug = item.get("slug", "")
                 product_url = f"https://silpo.ua/product/{slug}" if slug else ""
+                icon = item.get("icon") or ""
+                image_url = f"https://images.silpo.ua/products/300x300/webp/{icon}" if icon else ""
 
                 parsed.append({
                     "id": str(item.get("id", "")),
@@ -61,6 +63,7 @@ class SilpoParser:
                     "in_stock": True,
                     "url": product_url,
                     "size": str(item.get("displayRatio") or ""),
+                    "image": image_url,
                 })
 
             logging.info(f"[SILPO API] Пошук '{query}' (branch={branch_id[:8]}...) -> отримано {len(parsed)} товарів")

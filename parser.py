@@ -66,6 +66,8 @@ async def _fetch_novus_single(session: AsyncSession, query: str, zakaz_store_id:
                     old_price = val
 
             in_stock = bool(item.get("in_stock", True))
+            img = item.get("img") or {}
+            image_url = (img.get("s350x350") or img.get("s200x200") or img.get("s150x150") or "") if isinstance(img, dict) else ""
 
             products.append({
                 "id": str(item.get("ean") or item.get("sku") or ""),
@@ -74,6 +76,7 @@ async def _fetch_novus_single(session: AsyncSession, query: str, zakaz_store_id:
                 "old_price": old_price,
                 "in_stock": in_stock,
                 "url": item.get("web_url", ""),
+                "image": str(image_url),
             })
 
         logging.warning(f"[NOVUS API] Запит '{query}' (store={zakaz_store_id}) -> знайдено {len(products)} товарів")

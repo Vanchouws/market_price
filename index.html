@@ -10,10 +10,24 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
   <link rel="apple-touch-icon" href="/static/icon-192.png">
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <link rel="stylesheet" href="/static/style.css?v=5">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("marketprice_theme");
+        if (t === "dark" || (!t && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <header class="hero">
+    <div class="hero-top">
+      <button type="button" id="theme-btn" class="theme-btn" aria-label="Перемкнути тему">🌙 Темна</button>
+    </div>
     <h1>🛒 MarketPrice Kyiv</h1>
     <p>Порівнюй ціни в Novus, АТБ, Сільпо та Фора поруч із твоїм домом</p>
     <button type="button" id="install-btn" class="install-btn" hidden>📲 Встановити як додаток</button>
@@ -23,6 +37,9 @@
     <nav class="tabs" role="tablist" aria-label="Розділи">
       <button type="button" id="tab-btn-search" class="tab active" role="tab" aria-selected="true">
         🔎 Пошук та порівняння
+      </button>
+      <button type="button" id="tab-btn-catalog" class="tab" role="tab" aria-selected="false">
+        🛍️ Каталог
       </button>
       <button type="button" id="tab-btn-cart" class="tab" role="tab" aria-selected="false">
         📝 Список покупок <span id="cart-badge" class="badge-count">0</span>
@@ -42,9 +59,14 @@
             <div id="history-chips" class="chips"></div>
           </div>
 
-          <label>Район, метро або геолокація</label>
+          <label>Район, метро, карта або геолокація</label>
           <div id="zones" class="chips" role="group" aria-label="Популярні райони">
             <button type="button" id="geo-btn" class="chip chip-geo">📍 Моя геолокація</button>
+            <button type="button" id="map-btn" class="chip chip-geo">🗺️ Вибрати на карті</button>
+          </div>
+          <div id="map-wrap" class="map-wrap" hidden>
+            <div class="map-tip">Клікніть у будь-яку точку карти Києва, щоб знайти найближчі супермаркети</div>
+            <div id="map-canvas" class="map-canvas"></div>
           </div>
           <div id="geo-info" class="geo-info" hidden></div>
           <input id="location" name="location" type="text" maxlength="80"
@@ -60,7 +82,10 @@
             <button type="button" class="chip" data-market="fora">🔴 Фора</button>
           </div>
 
-          <button id="submit" class="primary" type="submit">🔎 Знайти ціни</button>
+          <div class="search-actions">
+            <button id="submit" class="primary" type="submit">🔎 Знайти ціни</button>
+            <button id="open-catalog-btn" class="secondary-action" type="button">🛍️ Каталог ближніх магазинів</button>
+          </div>
         </form>
       </section>
 
@@ -71,7 +96,40 @@
       <section id="results" class="results"></section>
     </section>
 
-    <!-- ВКЛАДКА 2: СПИСОК ПОКУПОК (CRUD + LOCALSTORAGE) -->
+    <!-- ВКЛАДКА 2: ВІЗУАЛЬНИЙ КАТАЛОГ ТОВАРІВ -->
+    <section id="panel-catalog" hidden>
+      <section class="card catalog-header-card">
+        <div class="catalog-loc-bar">
+          <div>
+            <h2 class="section-title" style="margin-bottom:4px">🛍️ Каталог супермаркетів</h2>
+            <div id="catalog-stores-info" class="catalog-stores-info">Оберіть категорію для завантаження товарів</div>
+          </div>
+          <button type="button" id="catalog-change-loc" class="chip chip-mini">📍 Змінити адресу</button>
+        </div>
+
+        <div id="catalog-cats" class="catalog-cats" role="group" aria-label="Категорії каталогу"></div>
+
+        <div class="catalog-controls">
+          <input id="catalog-search" type="search" maxlength="60" placeholder="Пошук у категорії (бренд, назва…)">
+          <label class="check"><input type="checkbox" id="catalog-only-common"> ⚖️ Тільки в 2+ мережах</label>
+          <label class="check"><input type="checkbox" id="catalog-only-promo"> 🏷️ Тільки акції</label>
+          <select id="catalog-sort" aria-label="Сортування каталогу">
+            <option value="matches">Спершу однакові в мережах</option>
+            <option value="diff_desc">Найбільша різниця цін</option>
+            <option value="price_asc">Найдешевші спочатку</option>
+            <option value="name">За назвою (А–Я)</option>
+          </select>
+        </div>
+      </section>
+
+      <section id="catalog-status" class="status" aria-live="polite"></section>
+      <section id="catalog-grid" class="catalog-grid"></section>
+      <div id="catalog-more-wrap" class="catalog-more-wrap" hidden>
+        <button type="button" id="catalog-more-btn" class="more">➕ Показати ще</button>
+      </div>
+    </section>
+
+    <!-- ВКЛАДКА 3: СПИСОК ПОКУПОК (CRUD + LOCALSTORAGE) -->
     <section id="panel-cart" hidden>
       <section class="card">
         <h2 id="cart-form-title" class="section-title">➕ Додати товар до списку покупок</h2>
@@ -148,6 +206,7 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <footer class="footer">MarketPrice Kyiv · дані беруться з публічних API мереж</footer>
-  <script src="/static/app.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

@@ -56,6 +56,8 @@ class ForaParser:
                 slug = item.get("slug", "")
                 product_url = f"https://fora.ua/product/{slug}" if slug else ""
                 in_stock = int(item.get("storeQuantity") or 1) > 0
+                raw_img = str(item.get("mainImage") or "")
+                image_url = "" if "no_photo" in raw_img else raw_img
 
                 parsed.append({
                     "id": str(item.get("id", "")),
@@ -65,6 +67,7 @@ class ForaParser:
                     "in_stock": in_stock,
                     "url": product_url,
                     "size": str(item.get("unit") or ""),
+                    "image": image_url,
                 })
 
             logging.info(f"[FORA API] Пошук '{query}' (filial={filial_id}) -> отримано {len(parsed)} товарів")

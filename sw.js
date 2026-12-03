@@ -1,8 +1,8 @@
-const CACHE_NAME = "marketprice-shell-v1";
+const CACHE_NAME = "marketprice-shell-v5";
 const SHELL_ASSETS = [
   "/",
-  "/static/style.css",
-  "/static/app.js",
+  "/static/style.css?v=5",
+  "/static/app.js?v=5",
   "/manifest.webmanifest",
   "/static/icon-192.png",
   "/static/icon-512.png"

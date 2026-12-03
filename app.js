@@ -1,6 +1,7 @@
 (() => {
   const CARD_PAGE = 5;
   const ROW_PAGE = 20;
+  const CATALOG_PAGE = 24;
   const LS_CART = "marketprice_shopping_list_v1";
   const LS_PREFS = "marketprice_prefs_v1";
   const MARKETS = [
@@ -41,6 +42,7 @@
   let filterText = "";
   let onlyStock = false;
   let onlyPromo = false;
+  let selectedSizes = new Set();
   let lastData = null;
   let userCoords = null;
   let cartFilter = "all";
@@ -60,7 +62,18 @@
   const toolbarEl = $("toolbar");
   const resultsEl = $("results");
   const geoBtn = $("geo-btn");
+  const mapBtn = $("map-btn");
+  const mapWrap = $("map-wrap");
   const geoInfo = $("geo-info");
+
+  let mapInstance = null;
+  let mapLayerGroup = null;
+  let lastNearestStores = null;
+  let catalogCategory = "all";
+  let catalogData = null;
+  let catalogLocKey = "";
+  let catalogVisible = CATALOG_PAGE;
+  let catalogLoading = false;
 
   // Відновлення збережених налаштувань
   if (prefs.location) locationInput.value = prefs.location;
@@ -69,11 +82,14 @@
   });
 
   function savePrefs() {
+    let activeTab = "search";
+    if (!$("panel-cart").hidden) activeTab = "cart";
+    else if (!$("panel-catalog").hidden) activeTab = "catalog";
     saveLS(LS_PREFS, {
       location: locationInput.value.trim(),
       market,
       history: (prefs.history || []).slice(0, 6),
-      activeTab: $("panel-cart").hidden ? "search" : "cart",
+      activeTab,
     });
   }
 
@@ -104,19 +120,35 @@
 
   // --- ВКЛАДКИ ---
   function switchTab(tab) {
-    const isCart = tab === "cart";
-    $("panel-search").hidden = isCart;
-    $("panel-cart").hidden = !isCart;
-    $("tab-btn-search").classList.toggle("active", !isCart);
-    $("tab-btn-cart").classList.toggle("active", isCart);
-    $("tab-btn-search").setAttribute("aria-selected", String(!isCart));
-    $("tab-btn-cart").setAttribute("aria-selected", String(isCart));
+    const target = tab === "cart" || tab === "catalog" ? tab : "search";
+    $("panel-search").hidden = target !== "search";
+    $("panel-catalog").hidden = target !== "catalog";
+    $("panel-cart").hidden = target !== "cart";
+
+    $("tab-btn-search").classList.toggle("active", target === "search");
+    $("tab-btn-catalog").classList.toggle("active", target === "catalog");
+    $("tab-btn-cart").classList.toggle("active", target === "cart");
+
+    $("tab-btn-search").setAttribute("aria-selected", String(target === "search"));
+    $("tab-btn-catalog").setAttribute("aria-selected", String(target === "catalog"));
+    $("tab-btn-cart").setAttribute("aria-selected", String(target === "cart"));
     savePrefs();
-    if (isCart) renderCart();
+    if (target === "cart") renderCart();
+    if (target === "catalog") ensureCatalogLoaded();
   }
 
   $("tab-btn-search").addEventListener("click", () => switchTab("search"));
+  $("tab-btn-catalog").addEventListener("click", () => switchTab("catalog"));
   $("tab-btn-cart").addEventListener("click", () => switchTab("cart"));
+  if ($("open-catalog-btn")) {
+    $("open-catalog-btn").addEventListener("click", () => switchTab("catalog"));
+  }
+  if ($("catalog-change-loc")) {
+    $("catalog-change-loc").addEventListener("click", () => {
+      switchTab("search");
+      locationInput.focus();
+    });
+  }
 
   // --- ІСТОРІЯ ПОШУКУ ---
   function renderHistory() {
@@ -151,22 +183,25 @@
     renderHistory();
   }
 
-  // --- ГЕОЛОКАЦІЯ ТА РАЙОНИ ---
+  // --- ГЕОЛОКАЦІЯ, КАРТА ТА РАЙОНИ ---
   function clearGeo() {
     userCoords = null;
+    lastNearestStores = null;
     geoBtn.classList.remove("active");
+    if (mapBtn) mapBtn.classList.remove("active");
     geoInfo.hidden = true;
     geoInfo.classList.remove("error");
     geoInfo.replaceChildren();
+    if (mapLayerGroup) mapLayerGroup.clearLayers();
   }
 
-  function showGeoInfo(stores) {
+  function showGeoInfo(stores, label = "📍 Найближчі магазини поруч із вами:") {
     geoInfo.hidden = false;
     geoInfo.classList.remove("error");
     geoInfo.replaceChildren();
     const title = document.createElement("div");
     const strong = document.createElement("strong");
-    strong.textContent = "📍 Найближчі магазини поруч із вами:";
+    strong.textContent = label;
     title.appendChild(strong);
 
     const list = document.createElement("div");
@@ -178,16 +213,117 @@
       item.textContent = `${m.label}: ${s.name}`;
       list.appendChild(item);
     });
-    geoInfo.append(title, list);
+    const catWrap = document.createElement("div");
+    catWrap.className = "geo-catalog-row";
+    const catBtn = document.createElement("button");
+    catBtn.type = "button";
+    catBtn.className = "geo-catalog-btn";
+    catBtn.textContent = "🛍️ Відкрити каталог цих магазинів";
+    catBtn.addEventListener("click", () => switchTab("catalog"));
+    catWrap.appendChild(catBtn);
+    geoInfo.append(title, list, catWrap);
   }
 
   function showGeoError(msg) {
     userCoords = null;
     geoBtn.classList.remove("active");
+    mapBtn.classList.remove("active");
     geoInfo.hidden = false;
     geoInfo.classList.add("error");
     geoInfo.textContent = "⚠️ " + msg;
   }
+
+  function updateMapMarkers(lat, lon, stores) {
+    if (!mapInstance || !mapLayerGroup || typeof L === "undefined") return;
+    mapLayerGroup.clearLayers();
+
+    const userPin = L.circleMarker([lat, lon], {
+      radius: 9,
+      color: "#1e3a8a",
+      fillColor: "#2563eb",
+      fillOpacity: 0.95,
+      weight: 3,
+    }).bindPopup("📍 Обрана точка");
+    userPin.addTo(mapLayerGroup);
+
+    const colors = { novus: "#16a34a", atb: "#2563eb", silpo: "#f97316", fora: "#dc2626" };
+    MARKETS.forEach((m) => {
+      const s = stores && stores[m.key];
+      if (!s || s.lat == null || s.lon == null) return;
+      L.polyline([[lat, lon], [s.lat, s.lon]], {
+        color: colors[m.key],
+        weight: 2,
+        dashArray: "5, 6",
+        opacity: 0.65,
+      }).addTo(mapLayerGroup);
+      L.circleMarker([s.lat, s.lon], {
+        radius: 7,
+        color: "#ffffff",
+        fillColor: colors[m.key],
+        fillOpacity: 0.95,
+        weight: 2,
+      }).bindPopup(`<b>${m.label}</b><br>${s.name}`).addTo(mapLayerGroup);
+    });
+  }
+
+  async function applyCoordsSelection(lat, lon, source) {
+    const r = await fetch(`/api/nearest?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || "Не вдалося знайти магазини");
+
+    $("zones").querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+    locationInput.value = "";
+    setFieldError(locationInput, $("loc-error"), "");
+
+    userCoords = { lat, lon };
+    lastNearestStores = data.stores;
+    geoBtn.classList.toggle("active", source === "geo");
+    mapBtn.classList.toggle("active", source === "map");
+
+    const heading = source === "map"
+      ? `🗺️ Найближчі магазини до точки (${lat.toFixed(4)}, ${lon.toFixed(4)}):`
+      : "📍 Найближчі магазини поруч із вами:";
+    showGeoInfo(data.stores, heading);
+    updateMapMarkers(lat, lon, data.stores);
+    savePrefs();
+  }
+
+  if (mapBtn) mapBtn.addEventListener("click", () => {
+    const opening = mapWrap.hidden;
+    if (!opening) {
+      mapWrap.hidden = true;
+      return;
+    }
+    if (typeof L === "undefined") {
+      showGeoError("Не вдалося завантажити карту. Перевірте підключення до інтернету.");
+      return;
+    }
+    mapWrap.hidden = false;
+    if (!mapInstance) {
+      const startLat = userCoords ? userCoords.lat : 50.4501;
+      const startLon = userCoords ? userCoords.lon : 30.5234;
+      mapInstance = L.map("map-canvas").setView([startLat, startLon], 12);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "© OpenStreetMap",
+        maxZoom: 19,
+      }).addTo(mapInstance);
+      mapLayerGroup = L.layerGroup().addTo(mapInstance);
+      mapInstance.on("click", async (ev) => {
+        try {
+          await applyCoordsSelection(ev.latlng.lat, ev.latlng.lng, "map");
+        } catch (err) {
+          showGeoError(err.message);
+        }
+      });
+    }
+    setTimeout(() => {
+      mapInstance.invalidateSize();
+      if (userCoords && lastNearestStores) {
+        mapInstance.setView([userCoords.lat, userCoords.lon], Math.max(mapInstance.getZoom(), 13));
+        updateMapMarkers(userCoords.lat, userCoords.lon, lastNearestStores);
+      }
+    }, 60);
+  });
 
   geoBtn.addEventListener("click", () => {
     if (geoBtn.classList.contains("active")) {
@@ -206,16 +342,8 @@
 
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
-        const lat = pos.coords.latitude;
-        const lon = pos.coords.longitude;
         try {
-          const r = await fetch(`/api/nearest?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
-          const data = await r.json();
-          if (!r.ok) throw new Error(data.error || "Не вдалося знайти магазини");
-          userCoords = { lat, lon };
-          geoBtn.classList.add("active");
-          showGeoInfo(data.stores);
-          savePrefs();
+          await applyCoordsSelection(pos.coords.latitude, pos.coords.longitude, "geo");
         } catch (err) {
           showGeoError(err.message);
         } finally {
@@ -406,6 +534,7 @@
   // --- ФІЛЬТРАЦІЯ ТА СОРТУВАННЯ РЕЗУЛЬТАТІВ ---
   function rowMatchesFilter(row) {
     const items = Object.values(row.cells);
+    if (selectedSizes.size > 0 && !(row.size_keys || []).some((k) => selectedSizes.has(k))) return false;
     if (filterText) {
       const needle = filterText.toLowerCase();
       const hitTitle = row.title.toLowerCase().includes(needle);
@@ -435,6 +564,7 @@
   function filterItemsList(items) {
     return items
       .filter((it) => {
+        if (selectedSizes.size > 0 && !selectedSizes.has(it.size_key)) return false;
         if (filterText && !it.name.toLowerCase().includes(filterText.toLowerCase())) return false;
         if (onlyStock && !it.in_stock) return false;
         if (onlyPromo && !it.old_price) return false;
@@ -605,7 +735,62 @@
       expBtn
     );
 
-    toolbarEl.append(top, controls);
+    toolbarEl.appendChild(top);
+
+    // Чекбокси вибору об'єму / ваги (працюють і для напоїв, і для будь-яких продуктів)
+    const sizes = data.sizes || [];
+    if (sizes.length > 0) {
+      const sBar = document.createElement("div");
+      sBar.className = "size-filter-bar";
+
+      const sLabel = document.createElement("span");
+      sLabel.className = "size-filter-label";
+      sLabel.textContent = "📏 Об'єм / вага (необов'язково):";
+      sBar.appendChild(sLabel);
+
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "chip chip-mini";
+      resetBtn.textContent = "✖ Скинути";
+      resetBtn.hidden = selectedSizes.size === 0;
+
+      const pills = [];
+      sizes.forEach((sz) => {
+        const lb = document.createElement("label");
+        const isChecked = selectedSizes.has(sz.key);
+        lb.className = "check-pill" + (isChecked ? " active" : "");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = isChecked;
+        cb.addEventListener("change", () => {
+          if (cb.checked) selectedSizes.add(sz.key);
+          else selectedSizes.delete(sz.key);
+          lb.classList.toggle("active", cb.checked);
+          resetBtn.hidden = selectedSizes.size === 0;
+          renderBodyOnly(lastData);
+        });
+        const cnt = document.createElement("span");
+        cnt.className = "size-count";
+        cnt.textContent = `(${sz.count})`;
+        lb.append(cb, document.createTextNode(sz.label + " "), cnt);
+        sBar.appendChild(lb);
+        pills.push({ lb, cb });
+      });
+
+      resetBtn.addEventListener("click", () => {
+        selectedSizes.clear();
+        pills.forEach(({ lb, cb }) => {
+          cb.checked = false;
+          lb.classList.remove("active");
+        });
+        resetBtn.hidden = true;
+        renderBodyOnly(lastData);
+      });
+      sBar.appendChild(resetBtn);
+      toolbarEl.appendChild(sBar);
+    }
+
+    toolbarEl.appendChild(controls);
   }
 
   function buildCell(it, isBest, diff) {
@@ -965,6 +1150,7 @@
       filterText = "";
       onlyStock = false;
       onlyPromo = false;
+      selectedSizes.clear();
 
       render(data);
       const total = Object.values(data.results).reduce((s, v) => s + v.items.length, 0);
@@ -1622,11 +1808,341 @@
     }
   });
 
+  // --- ВІЗУАЛЬНИЙ КАТАЛОГ ТОВАРІВ (Стиль АТБ для 4 мереж) ---
+  function getCatalogLocKey() {
+    if (userCoords) return `geo:${userCoords.lat.toFixed(4)},${userCoords.lon.toFixed(4)}`;
+    return "loc:" + locationInput.value.trim().toLowerCase();
+  }
+
+  function ensureCatalogLoaded() {
+    const curKey = getCatalogLocKey();
+    if (!catalogData || catalogLocKey !== curKey) {
+      loadCatalog(catalogCategory);
+    }
+  }
+
+  function setCatalogStatus(text, isError = false) {
+    const el = $("catalog-status");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("error", isError);
+  }
+
+  function renderCatalogCats(categories) {
+    const wrap = $("catalog-cats");
+    if (!wrap || !Array.isArray(categories)) return;
+    wrap.replaceChildren();
+    categories.forEach((cat) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip" + (cat.id === catalogCategory ? " active" : "");
+      btn.textContent = cat.title;
+      btn.addEventListener("click", () => {
+        if (catalogCategory === cat.id && catalogData && catalogLocKey === getCatalogLocKey()) return;
+        catalogCategory = cat.id;
+        loadCatalog(cat.id);
+      });
+      wrap.appendChild(btn);
+    });
+  }
+
+  function renderCatalogStoresInfo(stores) {
+    const el = $("catalog-stores-info");
+    if (!el || !stores) return;
+    const parts = MARKETS.map((m) => {
+      const s = stores[m.key];
+      return s ? `${m.short}: ${s.name}` : "";
+    }).filter(Boolean);
+    const prefix = userCoords ? "📍 Обрана точка на карті/гео" : (locationInput.value.trim() ? `📍 ${locationInput.value.trim()}` : "📍 Київ (за замовчуванням)");
+    el.textContent = `${prefix} · ${parts.join(" · ")}`;
+  }
+
+  function getFilteredCatalogRows() {
+    if (!catalogData || !Array.isArray(catalogData.rows)) return [];
+    const q = ($("catalog-search")?.value || "").trim().toLowerCase();
+    const onlyCommon = Boolean($("catalog-only-common")?.checked);
+    const onlyPromo = Boolean($("catalog-only-promo")?.checked);
+    const sortMode = $("catalog-sort")?.value || "matches";
+
+    const list = catalogData.rows.filter((r) => {
+      if (onlyCommon && r.count < 2) return false;
+      if (onlyPromo && !Object.values(r.cells || {}).some((c) => c && c.old_price && c.old_price > c.price)) {
+        return false;
+      }
+      if (q) {
+        const titles = [r.title, ...Object.values(r.cells || {}).map((c) => c.name || "")].join(" ").toLowerCase();
+        if (!titles.includes(q)) return false;
+      }
+      return true;
+    });
+
+    list.sort((a, b) => {
+      if (sortMode === "price_asc") return a.min - b.min;
+      if (sortMode === "diff_desc") return (b.diff - a.diff) || (b.count - a.count) || (a.min - b.min);
+      if (sortMode === "name") return a.title.localeCompare(b.title, "uk");
+      return (b.count - a.count) || (b.diff - a.diff) || (a.min - b.min);
+    });
+    return list;
+  }
+
+  function buildCatalogCard(row) {
+    const card = document.createElement("article");
+    const isCommon = row.count > 1 && Array.isArray(row.best) && row.best.length > 0;
+    card.className = "cat-card" + (isCommon ? " has-common" : "");
+
+    const cells = row.cells || {};
+    const hasSale = Object.values(cells).some((c) => c && c.old_price && c.old_price > c.price);
+
+    if (isCommon || hasSale) {
+      const badges = document.createElement("div");
+      badges.className = "cat-badges";
+      if (isCommon) {
+        const b = document.createElement("span");
+        b.className = "cat-badge-best";
+        const bestLabel = row.best
+          .map((k) => MARKETS.find((m) => m.key === k)?.short || k)
+          .join(" / ");
+        b.textContent = row.diff > 0
+          ? `🔥 Дешевше: ${bestLabel} (-${Number(row.diff).toFixed(0)} грн)`
+          : `⚖️ Однакова ціна`;
+        badges.appendChild(b);
+      }
+      if (hasSale) {
+        const s = document.createElement("span");
+        s.className = "cat-badge-sale";
+        s.textContent = "Акція";
+        badges.appendChild(s);
+      }
+      card.appendChild(badges);
+    }
+
+    const imgWrap = document.createElement("div");
+    imgWrap.className = "cat-img-wrap";
+    const imgUrl = safeUrl(row.image);
+    if (imgUrl) {
+      const img = document.createElement("img");
+      img.className = "cat-img";
+      img.src = imgUrl;
+      img.alt = row.title;
+      img.loading = "lazy";
+      img.addEventListener("error", () => {
+        const ph = document.createElement("span");
+        ph.className = "cat-img-fallback";
+        ph.textContent = "🛒";
+        imgWrap.replaceChildren(ph);
+      }, { once: true });
+      imgWrap.appendChild(img);
+    } else {
+      const ph = document.createElement("span");
+      ph.className = "cat-img-fallback";
+      ph.textContent = "🛒";
+      imgWrap.appendChild(ph);
+    }
+    card.appendChild(imgWrap);
+
+    const title = document.createElement("div");
+    title.className = "cat-title";
+    title.textContent = row.title;
+    title.title = row.title;
+    card.appendChild(title);
+
+    const meta = document.createElement("div");
+    meta.className = "cat-meta";
+    const sizeText = Object.values(cells).map((c) => c.size_label || c.size || "").find(Boolean) || "";
+    meta.textContent = row.count > 1
+      ? `${sizeText ? sizeText + " · " : ""}У ${row.count} мережах`
+      : sizeText;
+    card.appendChild(meta);
+
+    const pricesBox = document.createElement("div");
+    pricesBox.className = "cat-prices";
+
+    const entries = MARKETS
+      .filter((m) => cells[m.key] && cells[m.key].price > 0)
+      .map((m) => ({ market: m, cell: cells[m.key] }))
+      .sort((a, b) => a.cell.price - b.cell.price);
+
+    entries.forEach(({ market: m, cell }) => {
+      const isBest = isCommon && row.best.includes(m.key);
+      const href = safeUrl(cell.url);
+      const rowEl = document.createElement(href ? "a" : "div");
+      rowEl.className = "cat-price-row" + (isBest ? " best" : "");
+      if (href) {
+        rowEl.href = href;
+        rowEl.target = "_blank";
+        rowEl.rel = "noopener noreferrer";
+        rowEl.title = `Відкрити «${cell.name || row.title}» у ${m.short}`;
+      }
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "cat-store-name";
+      nameSpan.textContent = m.label;
+
+      const rightSpan = document.createElement("span");
+      rightSpan.className = "cat-price-right";
+      if (cell.old_price && cell.old_price > cell.price) {
+        const oldS = document.createElement("span");
+        oldS.className = "cat-price-old";
+        oldS.textContent = Number(cell.old_price).toFixed(2);
+        rightSpan.appendChild(oldS);
+      }
+      const valS = document.createElement("span");
+      valS.className = "cat-price-val";
+      valS.textContent = fmt(cell.price);
+      rightSpan.appendChild(valS);
+
+      if (href) {
+        const ext = document.createElement("span");
+        ext.className = "cat-price-ext";
+        ext.textContent = "↗";
+        rightSpan.appendChild(ext);
+      }
+
+      rowEl.append(nameSpan, rightSpan);
+      pricesBox.appendChild(rowEl);
+    });
+    card.appendChild(pricesBox);
+
+    const actions = document.createElement("div");
+    actions.className = "cat-actions";
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "cat-add-btn";
+    addBtn.textContent = "+ До списку покупок";
+    addBtn.addEventListener("click", () => addFromSearch(row.title, sizeText, cells));
+    actions.appendChild(addBtn);
+    card.appendChild(actions);
+
+    return card;
+  }
+
+  function renderCatalog() {
+    const grid = $("catalog-grid");
+    const moreWrap = $("catalog-more-wrap");
+    const moreBtn = $("catalog-more-btn");
+    if (!grid) return;
+    grid.replaceChildren();
+
+    if (!catalogData) {
+      if (moreWrap) moreWrap.hidden = true;
+      return;
+    }
+
+    const filtered = getFilteredCatalogRows();
+    const commonCount = filtered.filter((r) => r.count > 1).length;
+    setCatalogStatus(`Знайдено ${filtered.length} позицій у категорії «${catalogData.category.title}» (спільних для 2+ мереж: ${commonCount})`);
+
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.style.gridColumn = "1 / -1";
+      empty.textContent = "Нічого не знайдено за вибраними фільтрами";
+      grid.appendChild(empty);
+      if (moreWrap) moreWrap.hidden = true;
+      return;
+    }
+
+    filtered.slice(0, catalogVisible).forEach((row) => {
+      grid.appendChild(buildCatalogCard(row));
+    });
+
+    if (moreWrap && moreBtn) {
+      const rem = filtered.length - catalogVisible;
+      moreWrap.hidden = rem <= 0;
+      if (rem > 0) moreBtn.textContent = `➕ Показати ще (${rem})`;
+    }
+  }
+
+  async function loadCatalog(catId) {
+    if (catalogLoading) return;
+    catalogLoading = true;
+    catalogCategory = catId || catalogCategory || "all";
+    catalogVisible = CATALOG_PAGE;
+    const grid = $("catalog-grid");
+    const moreWrap = $("catalog-more-wrap");
+    if (grid) grid.replaceChildren();
+    if (moreWrap) moreWrap.hidden = true;
+    setCatalogStatus("Завантажуємо товари та фото з 4 мереж…");
+
+    const params = new URLSearchParams({ category: catalogCategory });
+    if (userCoords) {
+      params.set("lat", String(userCoords.lat));
+      params.set("lon", String(userCoords.lon));
+    } else if (locationInput.value.trim()) {
+      params.set("location", locationInput.value.trim());
+    }
+
+    try {
+      const r = await fetch(`/api/catalog?${params.toString()}`);
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || "Помилка завантаження каталогу");
+      catalogData = data;
+      catalogLocKey = getCatalogLocKey();
+      renderCatalogCats(data.categories);
+      renderCatalogStoresInfo(data.stores);
+      renderCatalog();
+    } catch (err) {
+      setCatalogStatus(err.message || "Не вдалося завантажити каталог", true);
+    } finally {
+      catalogLoading = false;
+    }
+  }
+
+  if ($("catalog-search")) {
+    $("catalog-search").addEventListener("input", () => {
+      catalogVisible = CATALOG_PAGE;
+      renderCatalog();
+    });
+  }
+  if ($("catalog-only-common")) {
+    $("catalog-only-common").addEventListener("change", () => {
+      catalogVisible = CATALOG_PAGE;
+      renderCatalog();
+    });
+  }
+  if ($("catalog-only-promo")) {
+    $("catalog-only-promo").addEventListener("change", () => {
+      catalogVisible = CATALOG_PAGE;
+      renderCatalog();
+    });
+  }
+  if ($("catalog-sort")) {
+    $("catalog-sort").addEventListener("change", () => {
+      catalogVisible = CATALOG_PAGE;
+      renderCatalog();
+    });
+  }
+  if ($("catalog-more-btn")) {
+    $("catalog-more-btn").addEventListener("click", () => {
+      catalogVisible += CATALOG_PAGE;
+      renderCatalog();
+    });
+  }
+
+  // --- ТЕМА (СВІТЛА / ТЕМНА) ---
+  const themeBtn = $("theme-btn");
+  function syncThemeBtn() {
+    if (!themeBtn) return;
+    const isDark = document.documentElement.dataset.theme === "dark";
+    themeBtn.textContent = isDark ? "☀️ Світла" : "🌙 Темна";
+  }
+  syncThemeBtn();
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      if (next === "dark") document.documentElement.dataset.theme = "dark";
+      else delete document.documentElement.dataset.theme;
+      try { localStorage.setItem("marketprice_theme", next); } catch {}
+      syncThemeBtn();
+    });
+  }
+
   // --- ІНІЦІАЛІЗАЦІЯ ТА PWA ---
   updateCartBadge();
   renderHistory();
   loadZones();
   if (prefs.activeTab === "cart") switchTab("cart");
+  else if (prefs.activeTab === "catalog") switchTab("catalog");
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});

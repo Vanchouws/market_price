@@ -82,7 +82,8 @@ class ATBParser:
                 "price": price,
                 "old_price": old_price,
                 "in_stock": in_stock,
-                "url": url
+                "url": url,
+                "image": str(item.get("picture") or ""),
             })
         return parsed
 

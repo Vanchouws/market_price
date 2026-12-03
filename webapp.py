@@ -6,6 +6,7 @@
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 
 from aiohttp import web
@@ -16,7 +17,7 @@ from atb_parser import ATBParser
 from silpo_parser import SilpoParser, DEFAULT_SILPO_BRANCH
 from fora_parser import ForaParser, DEFAULT_FORA_FILIAL
 from locations import find_stores_by_street, find_nearest_stores, POPULAR_ZONES
-from matching import group_products
+from matching import group_products, extract_size_info, collect_size_facets
 from smart_search import interpret_query, filter_and_rank, format_ai_hint
 
 load_dotenv()
@@ -28,7 +29,7 @@ _ALLOWED_STATIC = {"style.css", "app.js", "icon-192.png", "icon-512.png", "manif
 
 MARKETS = ("novus", "atb", "silpo", "fora")
 MARKET_TITLES = {"novus": "Novus", "atb": "АТБ", "silpo": "Сільпо", "fora": "Фора"}
-PER_MARKET_LIMIT = 30
+PER_MARKET_LIMIT = 45
 
 atb_parser = ATBParser()
 silpo_parser = SilpoParser()
@@ -55,13 +56,19 @@ def _norm(items: list, name_key: str, price_key: str) -> list:
     for it in items:
         if not isinstance(it, dict):
             continue
+        name = str(it.get(name_key) or "Товар")
+        raw_size = it.get("size") or ""
+        size_key, size_label, _ = extract_size_info(name, raw_size)
         out.append({
-            "name": str(it.get(name_key) or "Товар"),
+            "name": name,
             "price": float(it.get(price_key) or 0),
             "old_price": it.get("old_price"),
             "in_stock": bool(it.get("in_stock", True)),
             "url": it.get("url") or "",
-            "size": it.get("size") or "",
+            "image": str(it.get("image") or ""),
+            "size": raw_size or size_label,
+            "size_key": size_key,
+            "size_label": size_label,
         })
     return out
 
@@ -137,6 +144,8 @@ def resolve_stores_by_coords(lat: float, lon: float) -> dict:
                 "name": f"{st['name']} · {_format_dist(st['distance_km'])}",
                 "raw_name": st["name"],
                 "distance_km": st["distance_km"],
+                "lat": st["lat"],
+                "lon": st["lon"],
             }
         else:
             resolved[m] = fallback[m]
@@ -194,7 +203,9 @@ async def api_search(request: web.Request) -> web.Response:
             payload[m] = {"title": MARKET_TITLES[m], "store": stores[m]["name"],
                           "items": res, "error": False}
 
-    rows = group_products({m: v["items"] for m, v in payload.items()}, plan["corrected"])
+    items_map = {m: v["items"] for m, v in payload.items()}
+    rows = group_products(items_map, plan["corrected"])
+    sizes = collect_size_facets(items_map)
     return web.json_response({
         "query": query,
         "location": location,
@@ -205,6 +216,7 @@ async def api_search(request: web.Request) -> web.Response:
             "hint": format_ai_hint(plan),
             "source": plan["source"],
         },
+        "sizes": sizes,
         "results": payload,
         "rows": rows,
     })
@@ -352,6 +364,105 @@ async def api_basket(request: web.Request) -> web.Response:
     })
 
 
+CATALOG_CATEGORIES = [
+    {"id": "all", "title": "🛒 Все", "queries": ["молоко", "хліб", "вода", "сік", "сир", "ковбаса", "філе куряче", "морозиво", "шоколад", "кава", "макарони", "пельмені"]},
+    {"id": "dairy", "title": "🥛 Молочне", "queries": ["молоко", "кефір", "сметана"]},
+    {"id": "drinks", "title": "🥤 Напої", "queries": ["вода", "кола", "сік"]},
+    {"id": "bakery", "title": "🍞 Хліб і випічка", "queries": ["хліб", "батон", "булочка"]},
+    {"id": "cheese", "title": "🧀 Сири та йогурти", "queries": ["сир", "йогурт", "масло вершкове"]},
+    {"id": "meat", "title": "🥩 М'ясо та ковбаси", "queries": ["філе куряче", "ковбаса", "сосиски"]},
+    {"id": "icecream", "title": "🍨 Морозиво", "queries": ["морозиво"]},
+    {"id": "sweets", "title": "🍫 Солодощі", "queries": ["шоколад", "печиво", "цукерки"]},
+    {"id": "snacks", "title": "🥨 Снеки", "queries": ["чіпси", "сухарики", "горішки"]},
+    {"id": "coffee_tea", "title": "☕ Кава та чай", "queries": ["кава", "чай"]},
+    {"id": "grocery", "title": "🍝 Бакалія", "queries": ["макарони", "рис", "олія соняшникова"]},
+    {"id": "frozen", "title": "🥟 Заморозка", "queries": ["пельмені", "вареники"]},
+]
+_CATALOG_CAT_MAP = {c["id"]: c for c in CATALOG_CATEGORIES}
+_CATALOG_CACHE: dict[tuple, tuple[float, dict]] = {}
+_CATALOG_TTL = 300.0
+
+
+async def _fetch_category_for_market(market: str, queries: list[str], store_id: str) -> list:
+    sem = asyncio.Semaphore(4)
+
+    async def _bounded(q: str) -> list:
+        async with sem:
+            return await _run(market, q, store_id)
+
+    batches = await asyncio.gather(*[_bounded(q) for q in queries], return_exceptions=True)
+    merged, seen = [], set()
+    for b in batches:
+        if not isinstance(b, list):
+            continue
+        for it in b:
+            if float(it.get("price") or 0) <= 0:
+                continue
+            base_url = it["url"].split("?", 1)[0] if it.get("url") else ""
+            key = base_url or it["name"].lower()
+            if key not in seen:
+                seen.add(key)
+                merged.append(it)
+    return merged
+
+
+async def api_catalog(request: web.Request) -> web.Response:
+    cat_id = (request.query.get("category") or "all").strip().lower()
+    if cat_id not in _CATALOG_CAT_MAP:
+        cat_id = "all"
+    cat = _CATALOG_CAT_MAP[cat_id]
+
+    location = request.query.get("location", "").strip()
+    lat_raw = request.query.get("lat")
+    lon_raw = request.query.get("lon")
+    coords = _parse_coords(lat_raw, lon_raw)
+    if (lat_raw or lon_raw) and coords is None:
+        return web.json_response({"error": "Некоректні координати геолокації"}, status=400)
+    if len(location) > 80:
+        return web.json_response({"error": "Занадто довгий запит"}, status=400)
+
+    stores = resolve_stores_by_coords(*coords) if coords else resolve_stores(location)
+    cache_key = (cat_id, tuple((m, stores[m]["id"]) for m in MARKETS))
+    now = time.monotonic()
+    cached = _CATALOG_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _CATALOG_TTL:
+        return web.json_response(cached[1])
+
+    results = await asyncio.gather(
+        *[_fetch_category_for_market(m, cat["queries"], stores[m]["id"]) for m in MARKETS],
+        return_exceptions=True,
+    )
+
+    items_map = {}
+    errors = {}
+    for m, res in zip(MARKETS, results):
+        if isinstance(res, Exception) or not isinstance(res, list):
+            if isinstance(res, Exception):
+                logging.error("[CATALOG] %s: %s", m, res)
+            items_map[m] = []
+            errors[m] = True
+        else:
+            items_map[m] = res
+            errors[m] = False
+
+    rows = group_products(items_map, "")
+    total_items = sum(len(v) for v in items_map.values())
+    payload = {
+        "categories": [{"id": c["id"], "title": c["title"]} for c in CATALOG_CATEGORIES],
+        "category": {"id": cat["id"], "title": cat["title"]},
+        "stores": stores,
+        "errors": errors,
+        "rows": rows,
+        "total_items": total_items,
+    }
+    if total_items > 0:
+        _CATALOG_CACHE[cache_key] = (now, payload)
+        if len(_CATALOG_CACHE) > 64:
+            oldest = min(_CATALOG_CACHE, key=lambda k: _CATALOG_CACHE[k][0])
+            _CATALOG_CACHE.pop(oldest, None)
+    return web.json_response(payload)
+
+
 async def manifest_file(request: web.Request) -> web.FileResponse:
     return web.FileResponse(STATIC_DIR / "manifest.webmanifest", headers={"Content-Type": "application/manifest+json"})
 
@@ -381,6 +492,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/stores", api_stores)
     app.router.add_get("/api/nearest", api_nearest)
     app.router.add_get("/api/search", api_search)
+    app.router.add_get("/api/catalog", api_catalog)
     app.router.add_post("/api/basket", api_basket)
     if (BASE_DIR / "static").is_dir():
         app.router.add_static("/static/", STATIC_DIR, show_index=False)
