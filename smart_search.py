@@ -236,7 +236,35 @@ def _heuristic_plan(raw_query: str) -> dict:
             "source": "nlp",
         }
 
-    # 6. Загальний запит (із виправленням помилок)
+    # 6. Молоко -> відсіваємо круасани/печиво/косметику зі смаком молока
+    if "молоко" in words and not (words & {"згущене", "шоколад", "круасан", "печиво"}):
+        return {
+            "raw": raw_query,
+            "corrected": corrected,
+            "was_corrected": was_corrected,
+            "intent_label": "Молоко",
+            "queries": [corrected],
+            "must_any": ["молок"],
+            "prefer": ["пастериз", "ультрапастериз", "питне", "2,5%", "2.5%"],
+            "exclude": ["круасан", "печиво", "цукер", "шоколад", "торт", "батончик", "крем", "маска", "шампунь", "котяч", "корм"],
+            "source": "nlp",
+        }
+
+    # 7. Хліб -> відсіваємо квас/хліборізки/сухарі
+    if "хліб" in words and not (words & {"сухарі", "квас"}):
+        return {
+            "raw": raw_query,
+            "corrected": corrected,
+            "was_corrected": was_corrected,
+            "intent_label": "Хліб та випічка",
+            "queries": [corrected],
+            "must_any": ["хліб", "батон", "тостов"],
+            "prefer": ["хліб", "наріз", "батон"],
+            "exclude": ["квас", "пиво", "горілка", "водка", "дошка", "хлібниц", "ніж", "тостер", "панірувальн", "сухар", "корм"],
+            "source": "nlp",
+        }
+
+    # 8. Загальний запит (із виправленням помилок)
     return {
         "raw": raw_query,
         "corrected": corrected,

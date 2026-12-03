@@ -80,7 +80,7 @@
           <div class="form-grid">
             <div class="field">
               <label for="cart-name">Назва товару *</label>
-              <input id="cart-name" type="text" maxlength="80" placeholder="Наприклад: Молоко Селянське 2.5% 900г">
+              <input id="cart-name" type="text" maxlength="80" placeholder="Наприклад: хліб, молоко, пельмені">
               <div id="cart-name-err" class="field-error" hidden></div>
             </div>
             <div class="field field-sm">
@@ -89,8 +89,8 @@
               <div id="cart-qty-err" class="field-error" hidden></div>
             </div>
             <div class="field field-sm">
-              <label for="cart-price">Орієнт. ціна, грн</label>
-              <input id="cart-price" type="number" min="0" max="99999" step="0.01" placeholder="0.00">
+              <label for="cart-price">Макс. ціна (за шт), грн</label>
+              <input id="cart-price" type="number" min="0" max="99999" step="0.01" placeholder="напр. 40">
               <div id="cart-price-err" class="field-error" hidden></div>
             </div>
           </div>
@@ -133,6 +133,16 @@
           <button type="button" id="cart-clear-all" class="chip chip-danger">🗑️ Очистити все</button>
         </div>
       </section>
+
+      <div id="basket-match-wrap" class="basket-match-wrap" hidden>
+        <button type="button" id="basket-match-btn" class="primary">
+          🛒 Підібрати весь список у 4 магазинах (де дешевше?)
+        </button>
+        <div id="basket-loc-note" class="basket-loc-note"></div>
+      </div>
+
+      <section id="basket-status" class="status" aria-live="polite"></section>
+      <section id="basket-results" class="basket-results" hidden></section>
     </section>
   </main>
 

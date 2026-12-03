@@ -47,6 +47,9 @@
   let cartSort = "newest";
   let cartQuery = "";
   let toastTimer = null;
+  let basketData = null;
+  let selectedBasketMarket = null;
+  let basketPicks = {};
 
   const form = $("search-form");
   const qInput = $("q");
@@ -1169,6 +1172,18 @@
     listEl.replaceChildren();
     $("cart-footer-actions").hidden = cart.length === 0;
 
+    const activeCount = cart.filter((x) => !x.done).length;
+    $("basket-match-wrap").hidden = activeCount === 0;
+    if (activeCount > 0) {
+      const locText = userCoords
+        ? "моя геолокація"
+        : (locationInput.value.trim() || "Київ (базові магазини)");
+      $("basket-loc-note").textContent = `📍 Магазини підбиратимуться для локації: ${locText}`;
+    } else {
+      $("basket-results").hidden = true;
+      $("basket-status").textContent = "";
+    }
+
     let visible = cart.filter((it) => {
       if (cartFilter === "active" && it.done) return false;
       if (cartFilter === "done" && !it.done) return false;
@@ -1353,6 +1368,258 @@
       it.note || "",
     ]);
     downloadCsv("marketprice_shopping_list.csv", [header, ...body]);
+  });
+
+  // --- ПІДБІР УСЬОГО СПИСКУ ПО МАГАЗИНАХ ЗА БЮДЖЕТОМ ---
+  function calcMarketLiveTotal(mKey) {
+    if (!basketData) return { sum: 0, pickedCount: 0, totalItems: 0 };
+    const picks = basketPicks[mKey] || {};
+    let sum = 0;
+    let pickedCount = 0;
+    basketData.items.forEach((ev) => {
+      const fit = (ev.by_market[mKey] && ev.by_market[mKey].fitting) || [];
+      const idx = picks[ev.id] ?? 0;
+      const chosen = fit[idx];
+      if (chosen) {
+        sum += Number(chosen.price || 0) * (ev.qty || 1);
+        pickedCount += 1;
+      }
+    });
+    return { sum: Math.round(sum * 100) / 100, pickedCount, totalItems: basketData.items.length };
+  }
+
+  function renderBasketResults() {
+    const resEl = $("basket-results");
+    if (!basketData) {
+      resEl.hidden = true;
+      resEl.replaceChildren();
+      return;
+    }
+    resEl.hidden = false;
+    resEl.replaceChildren();
+
+    const cards = document.createElement("div");
+    cards.className = "basket-cards";
+
+    (basketData.ranked_markets || []).forEach((mKey) => {
+      const s = basketData.summary[mKey];
+      const live = calcMarketLiveTotal(mKey);
+      const isBest = mKey === basketData.best_market;
+      const isSel = mKey === selectedBasketMarket;
+
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = `basket-store-card ${mKey}` + (isBest ? " best" : "") + (isSel ? " selected" : "");
+      card.addEventListener("click", () => {
+        selectedBasketMarket = mKey;
+        renderBasketResults();
+      });
+
+      const head = document.createElement("div");
+      head.className = "bsc-head";
+      const title = document.createElement("span");
+      title.className = "bsc-title";
+      title.textContent = MARKETS.find((m) => m.key === mKey)?.label || s.title;
+      head.appendChild(title);
+      if (isBest) {
+        const badge = document.createElement("span");
+        badge.className = "badge-cheap";
+        badge.textContent = "🔥 Найдешевше";
+        head.appendChild(badge);
+      }
+
+      const st = document.createElement("div");
+      st.className = "bsc-store";
+      st.textContent = s.store;
+
+      const price = document.createElement("div");
+      price.className = "bsc-price";
+      price.textContent = live.pickedCount > 0 ? fmt(live.sum) : "Немає у бюджеті";
+
+      const meta = document.createElement("div");
+      meta.className = "bsc-meta";
+      let metaStr = `${live.pickedCount} з ${live.totalItems} у межах бюджету`;
+      if (basketData.total_budget > 0 && live.pickedCount === live.totalItems && live.sum <= basketData.total_budget) {
+        metaStr += ` · економія ${fmt(basketData.total_budget - live.sum)}`;
+      }
+      meta.textContent = metaStr;
+
+      const cta = document.createElement("div");
+      cta.className = "bsc-cta";
+      cta.textContent = isSel ? "✓ Обрано (товари нижче)" : "Обрати магазин →";
+
+      card.append(head, st, price, meta, cta);
+      cards.appendChild(card);
+    });
+    resEl.appendChild(cards);
+
+    // Детальний підбір товарів у вибраному магазині
+    if (!selectedBasketMarket || !basketData.summary[selectedBasketMarket]) return;
+    const mKey = selectedBasketMarket;
+    const sInfo = basketData.summary[mKey];
+    const live = calcMarketLiveTotal(mKey);
+
+    const drill = document.createElement("div");
+    drill.className = "card";
+
+    const dHead = document.createElement("div");
+    dHead.className = "drill-head";
+    const dTitle = document.createElement("div");
+    const h3 = document.createElement("h3");
+    h3.className = "stats-title";
+    h3.textContent = `🏬 Можливі товари у магазині: ${sInfo.store}`;
+    dTitle.appendChild(h3);
+
+    const dTotal = document.createElement("div");
+    dTotal.className = "drill-total";
+    dTotal.textContent = live.pickedCount > 0
+      ? `Разом: ${fmt(live.sum)} (${live.pickedCount}/${live.totalItems})`
+      : "Немає підходящих";
+    dHead.append(dTitle, dTotal);
+    drill.appendChild(dHead);
+
+    basketData.items.forEach((ev, idx) => {
+      const itemWrap = document.createElement("div");
+      itemWrap.className = "drill-item";
+
+      const itHead = document.createElement("div");
+      itHead.className = "drill-item-title";
+      itHead.textContent = `${idx + 1}. ${ev.name}` + (ev.qty > 1 ? ` × ${ev.qty} шт` : "");
+      if (ev.max_price > 0) {
+        const bSpan = document.createElement("span");
+        bSpan.className = "drill-budget";
+        bSpan.textContent = `(бюджет до ${fmt(ev.max_price)} за шт)`;
+        itHead.appendChild(bSpan);
+      }
+      itemWrap.appendChild(itHead);
+
+      const cell = ev.by_market[mKey] || { fitting: [], cheapest_over: null };
+      const fit = cell.fitting || [];
+
+      if (!fit.length) {
+        const miss = document.createElement("div");
+        miss.className = "drill-miss";
+        miss.textContent = ev.max_price > 0
+          ? `У цьому магазині не знайдено товарів до ${fmt(ev.max_price)}.`
+          : "У цьому магазині цей товар не знайдено.";
+        if (cell.cheapest_over) {
+          miss.textContent += ` Найближчий варіант: «${cell.cheapest_over.name}» за ${fmt(cell.cheapest_over.price)}.`;
+        }
+        itemWrap.appendChild(miss);
+      } else {
+        const vList = document.createElement("div");
+        vList.className = "variant-list";
+        const curIdx = (basketPicks[mKey] && basketPicks[mKey][ev.id]) ?? 0;
+
+        fit.forEach((variant, vIdx) => {
+          const vRow = document.createElement("div");
+          vRow.className = "variant-row" + (vIdx === curIdx ? " chosen" : "");
+          vRow.addEventListener("click", () => {
+            if (!basketPicks[mKey]) basketPicks[mKey] = {};
+            basketPicks[mKey][ev.id] = vIdx;
+            renderBasketResults();
+          });
+
+          const vInfo = document.createElement("div");
+          vInfo.className = "variant-info";
+          const vName = document.createElement("div");
+          vName.className = "variant-name";
+          vName.textContent = (vIdx === curIdx ? "✓ " : "") + variant.name + (variant.size ? ` · ${variant.size}` : "");
+          vInfo.appendChild(vName);
+
+          const vRight = document.createElement("div");
+          vRight.className = "variant-right";
+          const vPrice = document.createElement("span");
+          vPrice.className = "variant-price";
+          vPrice.textContent = fmt(variant.price);
+          vRight.appendChild(vPrice);
+
+          if (variant.old_price) {
+            const vOld = document.createElement("span");
+            vOld.className = "cell-old";
+            vOld.textContent = fmt(variant.old_price);
+            vRight.appendChild(vOld);
+          }
+
+          const url = safeUrl(variant.url);
+          if (url) {
+            const link = document.createElement("a");
+            link.className = "variant-link";
+            link.href = url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = "↗";
+            link.title = "Відкрити товар на сайті магазину";
+            link.addEventListener("click", (e) => e.stopPropagation());
+            vRight.appendChild(link);
+          }
+
+          vRow.append(vInfo, vRight);
+          vList.appendChild(vRow);
+        });
+        itemWrap.appendChild(vList);
+      }
+      drill.appendChild(itemWrap);
+    });
+
+    resEl.appendChild(drill);
+  }
+
+  $("basket-match-btn").addEventListener("click", async () => {
+    const active = cart.filter((x) => !x.done);
+    if (!active.length) return;
+    if (active.length > 15) {
+      showToast("⚠️ Для підбору беремо перші 15 не куплених товарів");
+    }
+
+    const btn = $("basket-match-btn");
+    const statusElB = $("basket-status");
+    btn.disabled = true;
+    statusElB.classList.remove("error");
+    statusElB.textContent = "🔎 Шукаю всі товари зі списку у Novus, АТБ, Сільпо та Фора…";
+    $("basket-results").hidden = true;
+
+    try {
+      const payload = {
+        location: locationInput.value.trim(),
+        lat: userCoords ? userCoords.lat : null,
+        lon: userCoords ? userCoords.lon : null,
+        items: active.slice(0, 15).map((it) => ({
+          id: it.id,
+          name: it.name,
+          qty: it.qty || 1,
+          max_price: it.price || 0,
+        })),
+      };
+      const r = await fetch("/api/basket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || "Помилка підбору кошика");
+
+      basketData = data;
+      selectedBasketMarket = data.best_market || (data.ranked_markets && data.ranked_markets[0]) || "novus";
+      basketPicks = {};
+      MARKETS.forEach((m) => {
+        basketPicks[m.key] = {};
+        data.items.forEach((ev) => {
+          basketPicks[m.key][ev.id] = 0;
+        });
+      });
+
+      const bestInfo = data.best_market ? data.summary[data.best_market] : null;
+      statusElB.textContent = bestInfo
+        ? `✅ Найдешевше зібрати кошик у «${bestInfo.title}» (${fmt(bestInfo.total_in_budget)}). Натисніть на будь-який магазин нижче, щоб переглянути варіанти:`
+        : "Підбір завершено. Натисніть на магазин для перегляду товарів:";
+      renderBasketResults();
+    } catch (err) {
+      statusElB.classList.add("error");
+      statusElB.textContent = "❌ " + err.message;
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // --- ІНІЦІАЛІЗАЦІЯ ТА PWA ---

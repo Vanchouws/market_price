@@ -561,6 +561,88 @@ a.item-main:hover .name { text-decoration: underline; }
 }
 .cart-footer-actions[hidden] { display: none; }
 
+/* Підбір усього списку по магазинах */
+.basket-match-wrap { margin-top: 12px; }
+.basket-match-wrap[hidden] { display: none; }
+.basket-loc-note { text-align: center; font-size: .8rem; color: var(--muted); margin-top: 6px; }
+.basket-results { margin-top: 14px; display: flex; flex-direction: column; gap: 14px; }
+.basket-results[hidden] { display: none; }
+
+.basket-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.basket-store-card {
+  background: var(--card);
+  border: 2px solid var(--border);
+  border-top-width: 5px;
+  border-radius: 14px;
+  padding: 14px 16px;
+  cursor: pointer;
+  text-align: left;
+  transition: .15s;
+  box-shadow: 0 4px 14px rgba(20, 30, 60, .05);
+}
+.basket-store-card.novus { border-top-color: var(--novus); }
+.basket-store-card.atb { border-top-color: var(--atb); }
+.basket-store-card.silpo { border-top-color: var(--silpo); }
+.basket-store-card.fora { border-top-color: var(--fora); }
+.basket-store-card:hover { transform: translateY(-1px); border-color: var(--accent); }
+.basket-store-card.best { background: var(--cheap-bg); border-color: var(--cheap); }
+.basket-store-card.selected { box-shadow: 0 0 0 3px rgba(37, 99, 235, .28); }
+.basket-store-card.best.selected { box-shadow: 0 0 0 3px rgba(220, 38, 38, .28); }
+
+.bsc-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.bsc-title { font-weight: 700; font-size: 1.05rem; }
+.bsc-store { font-size: .75rem; color: var(--muted); margin-top: 3px; }
+.bsc-price { font-size: 1.35rem; font-weight: 800; margin-top: 10px; }
+.basket-store-card.best .bsc-price { color: var(--cheap); }
+.bsc-meta { font-size: .82rem; color: var(--muted); margin-top: 4px; }
+.bsc-cta { font-size: .82rem; font-weight: 600; color: var(--accent); margin-top: 8px; }
+.basket-store-card.best .bsc-cta { color: var(--cheap); }
+
+.drill-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.drill-total { font-size: 1.15rem; font-weight: 800; color: var(--accent); }
+.drill-item { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.drill-item:last-child { border-bottom: 0; padding-bottom: 0; }
+.drill-item-title { font-weight: 700; font-size: .98rem; margin-bottom: 8px; }
+.drill-budget { font-weight: 500; font-size: .84rem; color: var(--muted); margin-left: 6px; }
+.variant-list { display: flex; flex-direction: column; gap: 6px; }
+.variant-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fafcff;
+  cursor: pointer;
+}
+.variant-row:hover { border-color: var(--accent); background: #f0f6ff; }
+.variant-row.chosen {
+  border-color: var(--cheap);
+  background: var(--cheap-bg);
+}
+.variant-info { flex: 1; min-width: 0; }
+.variant-name { font-size: .9rem; font-weight: 500; }
+.variant-right { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.variant-price { font-weight: 700; font-size: .98rem; }
+.variant-row.chosen .variant-price { color: var(--cheap); }
+.variant-link { text-decoration: none; font-size: .95rem; padding: 2px 6px; border-radius: 6px; }
+.variant-link:hover { background: rgba(0, 0, 0, .06); }
+.drill-miss { font-size: .86rem; color: #b91c1c; background: #fef2f2; padding: 8px 12px; border-radius: 8px; }
+
 .toast {
   position: fixed;
   bottom: 20px;

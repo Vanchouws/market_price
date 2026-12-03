@@ -210,6 +210,148 @@ async def api_search(request: web.Request) -> web.Response:
     })
 
 
+async def _basket_item_search(item: dict, stores: dict) -> dict:
+    name = item["name"]
+    qty = item["qty"]
+    max_price = item["max_price"]
+
+    plan = await interpret_query(name)
+    raw_batches = await asyncio.gather(
+        *[_run_smart(m, plan, stores[m]["id"]) for m in MARKETS],
+        return_exceptions=True,
+    )
+
+    by_market = {}
+    for m, res in zip(MARKETS, raw_batches):
+        if isinstance(res, Exception) or not isinstance(res, list):
+            by_market[m] = {"fitting": [], "cheapest_over": None, "error": True}
+            continue
+        # Сортуємо: спочатку ті, що в наявності, і за зростанням ціни
+        ordered = sorted(res, key=lambda x: (0 if x.get("in_stock", True) else 1, float(x.get("price") or 0)))
+        if max_price and max_price > 0:
+            fitting = [x for x in ordered if float(x.get("price") or 0) <= max_price][:12]
+            over = [x for x in ordered if float(x.get("price") or 0) > max_price]
+            cheapest_over = over[0] if over else None
+        else:
+            fitting = ordered[:12]
+            cheapest_over = None
+        by_market[m] = {"fitting": fitting, "cheapest_over": cheapest_over, "error": False}
+
+    return {
+        "id": item["id"],
+        "name": name,
+        "corrected": plan["corrected"],
+        "qty": qty,
+        "max_price": max_price,
+        "by_market": by_market,
+    }
+
+
+async def api_basket(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Очікувався коректний JSON"}, status=400)
+
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return web.json_response({"error": "Додайте хоча б один товар у список"}, status=400)
+    if len(raw_items) > 15:
+        return web.json_response({"error": "Максимум 15 товарів за один підбір"}, status=400)
+
+    location = str(body.get("location") or "").strip()
+    if len(location) > 80:
+        return web.json_response({"error": "Занадто довга назва локації"}, status=400)
+
+    lat_val = body.get("lat")
+    lon_val = body.get("lon")
+    coords = _parse_coords(str(lat_val) if lat_val is not None else None,
+                           str(lon_val) if lon_val is not None else None)
+    if (lat_val is not None or lon_val is not None) and coords is None:
+        return web.json_response({"error": "Некоректні координати геолокації"}, status=400)
+
+    cleaned_items = []
+    for idx, it in enumerate(raw_items):
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()
+        if len(name) < 2 or len(name) > 80:
+            return web.json_response({"error": f"Некоректна назва товару #{idx + 1}"}, status=400)
+        try:
+            qty = int(it.get("qty") or 1)
+            qty = max(1, min(99, qty))
+        except (TypeError, ValueError):
+            qty = 1
+        raw_max = it.get("max_price")
+        try:
+            max_price = round(float(raw_max), 2) if raw_max not in (None, "", 0, "0") else 0.0
+            if max_price < 0 or max_price > 99999:
+                raise ValueError()
+        except (TypeError, ValueError):
+            return web.json_response({"error": f"Некоректний бюджет для «{name}»"}, status=400)
+
+        cleaned_items.append({
+            "id": str(it.get("id") or idx),
+            "name": name,
+            "qty": qty,
+            "max_price": max_price,
+        })
+
+    if not cleaned_items:
+        return web.json_response({"error": "Список порожній"}, status=400)
+
+    stores = resolve_stores_by_coords(*coords) if coords else resolve_stores(location)
+    evaluated = await asyncio.gather(*[_basket_item_search(it, stores) for it in cleaned_items])
+
+    total_budget = round(sum(it["max_price"] * it["qty"] for it in cleaned_items if it["max_price"] > 0), 2)
+    summary = {}
+    for m in MARKETS:
+        in_budget_count = 0
+        found_any_count = 0
+        total_in_budget = 0.0
+        total_cheapest_all = 0.0
+        for ev in evaluated:
+            cell = ev["by_market"][m]
+            q = ev["qty"]
+            if cell["fitting"]:
+                in_budget_count += 1
+                found_any_count += 1
+                p = float(cell["fitting"][0]["price"])
+                total_in_budget += p * q
+                total_cheapest_all += p * q
+            elif cell["cheapest_over"]:
+                found_any_count += 1
+                total_cheapest_all += float(cell["cheapest_over"]["price"]) * q
+        summary[m] = {
+            "title": MARKET_TITLES[m],
+            "store": stores[m]["name"],
+            "in_budget_count": in_budget_count,
+            "found_any_count": found_any_count,
+            "total_items": len(evaluated),
+            "total_in_budget": round(total_in_budget, 2),
+            "total_cheapest_all": round(total_cheapest_all, 2),
+        }
+
+    ranked = sorted(
+        MARKETS,
+        key=lambda m: (
+            -summary[m]["in_budget_count"],
+            -summary[m]["found_any_count"],
+            summary[m]["total_cheapest_all"] if summary[m]["found_any_count"] > 0 else 1e9,
+        ),
+    )
+    best_market = ranked[0] if summary[ranked[0]]["found_any_count"] > 0 else None
+
+    return web.json_response({
+        "stores": stores,
+        "total_budget": total_budget,
+        "ranked_markets": list(ranked),
+        "best_market": best_market,
+        "summary": summary,
+        "items": evaluated,
+    })
+
+
 async def manifest_file(request: web.Request) -> web.FileResponse:
     return web.FileResponse(STATIC_DIR / "manifest.webmanifest", headers={"Content-Type": "application/manifest+json"})
 
@@ -239,6 +381,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/stores", api_stores)
     app.router.add_get("/api/nearest", api_nearest)
     app.router.add_get("/api/search", api_search)
+    app.router.add_post("/api/basket", api_basket)
     if (BASE_DIR / "static").is_dir():
         app.router.add_static("/static/", STATIC_DIR, show_index=False)
     else:
