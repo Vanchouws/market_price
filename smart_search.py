@@ -265,13 +265,28 @@ def _heuristic_plan(raw_query: str) -> dict:
         }
 
     # 8. Загальний запит (із виправленням помилок)
+    # Для багатослівних назв («Чипси Люкс зі смаком сиру 170г») головне слово — перше:
+    # інакше магазин знаходить за брендом «Люкс» соуси, сири й горілку.
+    head_words = [w for w in re.findall(r"[a-zа-яіїєґ\-]+", low) if len(w) >= 3]
+    queries = [corrected]
+    must_any: list = []
+    if len(head_words) >= 2:
+        head = head_words[0]
+        stem = head[:5] if len(head) > 5 else head
+        must_any = [stem]
+        if "чипс" in stem:
+            must_any.append("чіпс")
+        elif "чіпс" in stem:
+            must_any.append("чипс")
+        if head not in queries:
+            queries.append(head)
     return {
         "raw": raw_query,
         "corrected": corrected,
         "was_corrected": was_corrected,
         "intent_label": "",
-        "queries": [corrected],
-        "must_any": [],
+        "queries": queries,
+        "must_any": must_any,
         "prefer": [w for w in words if len(w) >= 3],
         "exclude": ["корм", "котяч", "собач"] if not (words & {"корм", "кіт", "котячий", "собачий", "віскас", "фелікс", "пуріна"}) else [],
         "source": "nlp",
